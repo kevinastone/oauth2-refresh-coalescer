@@ -109,9 +109,7 @@ impl TokenProxy {
         };
 
         let status = resp.status();
-        for &h in HOP_BY_HOP {
-            resp.headers_mut().remove(h);
-        }
+        strip_hop_by_hop(resp.headers_mut());
         resp.headers_mut().remove(X_TOKEN_CACHE);
         let headers = std::mem::take(resp.headers_mut());
 
@@ -155,9 +153,7 @@ impl TokenProxy {
         mut headers: HeaderMap,
         body: String,
     ) -> reqwest::Request {
-        for &h in HOP_BY_HOP {
-            headers.remove(h);
-        }
+        strip_hop_by_hop(&mut headers);
         headers.remove(header::HOST);
         headers.remove(header::ACCEPT_ENCODING);
 
@@ -220,6 +216,17 @@ async fn post_token(
         proxy.coalesce_refresh(headers, body).await
     } else {
         proxy.forward_bypass(Method::POST, headers, body).await
+    }
+}
+
+fn strip_hop_by_hop(headers: &mut HeaderMap) {
+    if let Some(val) = headers.remove(header::CONNECTION) {
+        for name in val.to_str().unwrap_or_default().split(',') {
+            headers.remove(name.trim());
+        }
+    }
+    for &name in HOP_BY_HOP {
+        headers.remove(name);
     }
 }
 
