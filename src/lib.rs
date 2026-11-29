@@ -1,6 +1,5 @@
 use anyhow::Context;
 use std::future::Future;
-use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio_util::task::TaskTracker;
@@ -8,7 +7,7 @@ use tokio_util::task::TaskTracker;
 pub mod args;
 pub use args::Args;
 
-pub mod proxy;
+mod proxy;
 
 pub async fn run(
     args: Args,
@@ -34,8 +33,7 @@ pub async fn run_with_listener(
 
     let tracker = TaskTracker::new();
     let drain_timeout = *args.upstream_timeout + Duration::from_secs(2);
-    let state = Arc::new(proxy::AppState::new(&args, tracker.clone())?);
-    let app = proxy::build_router(state);
+    let app = proxy::build_router(&args, tracker.clone())?;
 
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)

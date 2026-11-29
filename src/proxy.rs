@@ -30,16 +30,15 @@ const HOP_BY_HOP: &[&str] = &[
     "content-length",
 ];
 
-pub struct AppState {
+struct AppState {
     upstream_client: reqwest::Client,
     token_url: Url,
-    max_body_bytes: usize,
     cache: Cache<CacheKey, axum::http::Response<Bytes>>,
     tracker: TaskTracker,
 }
 
 impl AppState {
-    pub fn new(args: &Args, tracker: TaskTracker) -> anyhow::Result<Self> {
+    fn new(args: &Args, tracker: TaskTracker) -> anyhow::Result<Self> {
         let mut token_url = args.upstream_url.clone();
         token_url
             .path_segments_mut()
@@ -69,7 +68,6 @@ impl AppState {
         Ok(Self {
             upstream_client: builder.build().context("failed to build upstream client")?,
             token_url,
-            max_body_bytes: args.max_body_bytes,
             cache,
             tracker,
         })
@@ -116,13 +114,13 @@ impl AppState {
     }
 }
 
-pub fn build_router(state: Arc<AppState>) -> Router {
-    let max_body = state.max_body_bytes;
-    Router::new()
+pub fn build_router(args: &Args, tracker: TaskTracker) -> anyhow::Result<Router> {
+    let state = Arc::new(AppState::new(args, tracker)?);
+    Ok(Router::new()
         .route("/healthz", get(async || "ok\n"))
         .route("/oauth2/token", post(post_token).options(options_token))
-        .layer(DefaultBodyLimit::max(max_body))
-        .with_state(state)
+        .layer(DefaultBodyLimit::max(args.max_body_bytes))
+        .with_state(state))
 }
 
 #[tracing::instrument(
