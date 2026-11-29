@@ -33,7 +33,6 @@ const HOP_BY_HOP: &[&str] = &[
 pub struct AppState {
     upstream_client: reqwest::Client,
     token_url: Url,
-    upstream_host: Option<HeaderValue>,
     max_body_bytes: usize,
     cache: Cache<CacheKey, axum::http::Response<Bytes>>,
     tracker: TaskTracker,
@@ -54,6 +53,10 @@ impl AppState {
             .pool_idle_timeout(Duration::from_secs(30))
             .timeout(*args.upstream_timeout);
 
+        if let Some(ref host) = args.upstream_host {
+            builder = builder.default_headers(HeaderMap::from_iter([(header::HOST, host.clone())]));
+        }
+
         if let Some(ref certs) = args.ca_certs {
             builder = builder.tls_certs_only(certs.clone());
         }
@@ -66,7 +69,6 @@ impl AppState {
         Ok(Self {
             upstream_client: builder.build().context("failed to build upstream client")?,
             token_url,
-            upstream_host: args.upstream_host.clone(),
             max_body_bytes: args.max_body_bytes,
             cache,
             tracker,
@@ -104,10 +106,6 @@ impl AppState {
         }
         headers.remove(header::HOST);
         headers.remove(header::ACCEPT_ENCODING);
-
-        if let Some(ref host) = self.upstream_host {
-            headers.insert(header::HOST, host.clone());
-        }
 
         let mut req = reqwest::Request::new(method, self.token_url.clone());
         *req.headers_mut() = headers;
