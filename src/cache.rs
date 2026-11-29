@@ -1,11 +1,41 @@
 use axum::body::Bytes;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponseParts, ResponseParts};
 use moka::future::Cache;
 use sha2::{Digest, Sha256};
+use std::convert::Infallible;
 use std::future::Future;
 use std::time::Duration;
 use tokio_util::task::TaskTracker;
 use tracing::Instrument;
+
+pub(crate) const X_TOKEN_CACHE: HeaderName = HeaderName::from_static("x-token-cache");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CacheStatus {
+    Hit,
+    Miss,
+    Bypass,
+}
+
+impl From<CacheStatus> for HeaderValue {
+    fn from(status: CacheStatus) -> Self {
+        match status {
+            CacheStatus::Hit => Self::from_static("HIT"),
+            CacheStatus::Miss => Self::from_static("MISS"),
+            CacheStatus::Bypass => Self::from_static("BYPASS"),
+        }
+    }
+}
+
+impl IntoResponseParts for CacheStatus {
+    type Error = Infallible;
+
+    fn into_response_parts(self, mut res: ResponseParts) -> Result<ResponseParts, Self::Error> {
+        res.headers_mut().insert(X_TOKEN_CACHE, self.into());
+        Ok(res)
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct TokenCache {
@@ -26,45 +56,44 @@ impl TokenCache {
         &self,
         key: CacheKey,
         fetch: F,
-    ) -> Option<(&'static str, axum::http::Response<Bytes>)>
+    ) -> Option<(CacheStatus, axum::http::Response<Bytes>)>
     where
         F: Future<Output = axum::http::Response<Bytes>> + Send + 'static,
     {
         let cache = self.cache.clone();
+        let fut = async move {
+            let res = cache
+                .entry(key)
+                .or_try_insert_with(cache_if_ok(fetch))
+                .await;
+            match res {
+                Ok(e) if !e.is_fresh() => (CacheStatus::Hit, e.into_value()),
+                Ok(e) => (CacheStatus::Miss, e.into_value()),
+                Err(err) => (CacheStatus::Miss, err.as_ref().clone()),
+            }
+        };
 
         // Detach into TaskTracker so a mid-flight client disconnect cannot cancel an in-flight
         // single-use Kanidm refresh token rotation or trigger a duplicate upstream replay.
-        let join = self.tracker.clone().spawn(
-            async move {
-                match cache
-                    .entry(key)
-                    .or_try_insert_with(async move {
-                        let resp = fetch.await;
-                        if resp.status() == StatusCode::OK {
-                            Ok(resp)
-                        } else {
-                            Err(resp)
-                        }
-                    })
-                    .await
-                {
-                    Ok(entry) => {
-                        let status = if entry.is_fresh() { "MISS" } else { "HIT" };
-                        (status, entry.into_value())
-                    }
-                    Err(err) => ("MISS", err.as_ref().clone()),
-                }
-            }
-            .in_current_span(),
-        );
+        self.tracker
+            .spawn(fut.in_current_span())
+            .await
+            .inspect_err(|err| tracing::error!(error = %err, "detached refresh task failed"))
+            .ok()
+    }
+}
 
-        match join.await {
-            Ok(res) => Some(res),
-            Err(err) => {
-                tracing::error!(error = %err, "detached refresh task failed");
-                None
-            }
-        }
+async fn cache_if_ok<F>(
+    fetch: F,
+) -> Result<axum::http::Response<Bytes>, axum::http::Response<Bytes>>
+where
+    F: Future<Output = axum::http::Response<Bytes>>,
+{
+    let resp = fetch.await;
+    if resp.status() == StatusCode::OK {
+        Ok(resp)
+    } else {
+        Err(resp)
     }
 }
 

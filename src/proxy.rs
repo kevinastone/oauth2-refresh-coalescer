@@ -1,9 +1,9 @@
 use crate::args::Args;
-use crate::cache::{CacheKey, TokenCache};
+use crate::cache::{CacheKey, CacheStatus, TokenCache, X_TOKEN_CACHE};
 use anyhow::Context;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Request, State};
-use axum::http::{HeaderMap, HeaderName, Method, StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -14,8 +14,6 @@ use std::time::{Duration, Instant};
 use tokio_util::task::TaskTracker;
 use tracing::{Span, field};
 use url::Url;
-
-const X_TOKEN_CACHE: HeaderName = HeaderName::from_static("x-token-cache");
 
 const HOP_BY_HOP: &[&str] = &[
     "connection",
@@ -69,7 +67,7 @@ impl TokenProxy {
 
     async fn forward_bypass(&self, method: Method, headers: HeaderMap, body: String) -> Response {
         let resp = self.forward_upstream(method, headers, body).await;
-        ([(X_TOKEN_CACHE, "BYPASS")], resp.map(Body::from)).into_response()
+        (CacheStatus::Bypass, resp.map(Body::from)).into_response()
     }
 
     async fn coalesce_refresh(&self, headers: HeaderMap, body: String) -> Response {
@@ -83,9 +81,9 @@ impl TokenProxy {
                 proxy.forward_upstream(Method::POST, headers, body).await
             })
             .await
-            .unwrap_or_else(|| ("MISS", bad_gateway()));
+            .unwrap_or_else(|| (CacheStatus::Miss, bad_gateway()));
 
-        ([(X_TOKEN_CACHE, cache_status)], resp.map(Body::from)).into_response()
+        (cache_status, resp.map(Body::from)).into_response()
     }
 
     #[tracing::instrument(name = "upstream.token", level = "debug", skip_all)]
