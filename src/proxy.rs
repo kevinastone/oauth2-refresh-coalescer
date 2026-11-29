@@ -10,6 +10,7 @@ use axum::{Form, Router};
 use moka::future::Cache;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::task::TaskTracker;
@@ -31,14 +32,73 @@ const HOP_BY_HOP: &[&str] = &[
     "content-length",
 ];
 
-struct AppState {
-    upstream_client: reqwest::Client,
-    token_url: Url,
+struct TokenCache {
     cache: Cache<CacheKey, axum::http::Response<Bytes>>,
     tracker: TaskTracker,
 }
 
-impl AppState {
+impl TokenCache {
+    fn new(max_entries: u64, ttl: Duration, tracker: TaskTracker) -> Self {
+        let cache = Cache::builder()
+            .max_capacity(max_entries)
+            .time_to_live(ttl)
+            .build();
+        Self { cache, tracker }
+    }
+
+    async fn get_or_fetch<F>(
+        &self,
+        key: CacheKey,
+        fetch: F,
+    ) -> (&'static str, axum::http::Response<Bytes>)
+    where
+        F: Future<Output = axum::http::Response<Bytes>> + Send + 'static,
+    {
+        let cache = self.cache.clone();
+
+        // Detach into TaskTracker so a mid-flight client disconnect cannot cancel an in-flight
+        // single-use Kanidm refresh token rotation or trigger a duplicate upstream replay.
+        let join = self.tracker.clone().spawn(
+            async move {
+                match cache
+                    .entry(key)
+                    .or_try_insert_with(async move {
+                        let resp = fetch.await;
+                        if resp.status() == StatusCode::OK {
+                            Ok(resp)
+                        } else {
+                            Err(resp)
+                        }
+                    })
+                    .await
+                {
+                    Ok(entry) => {
+                        let status = if entry.is_fresh() { "MISS" } else { "HIT" };
+                        (status, entry.into_value())
+                    }
+                    Err(err) => ("MISS", err.as_ref().clone()),
+                }
+            }
+            .in_current_span(),
+        );
+
+        match join.await {
+            Ok(res) => res,
+            Err(err) => {
+                tracing::error!(error = %err, "detached refresh task failed");
+                ("MISS", bad_gateway())
+            }
+        }
+    }
+}
+
+struct TokenProxy {
+    client: reqwest::Client,
+    token_url: Url,
+    cache: TokenCache,
+}
+
+impl TokenProxy {
     fn new(args: &Args, tracker: TaskTracker) -> anyhow::Result<Self> {
         let mut token_url = args.upstream_url.clone();
         token_url
@@ -61,37 +121,94 @@ impl AppState {
             builder = builder.tls_certs_only(certs.clone());
         }
 
-        let cache = Cache::builder()
-            .max_capacity(args.cache_max_entries)
-            .time_to_live(*args.cache_ttl)
-            .build();
-
         Ok(Self {
-            upstream_client: builder.build().context("failed to build upstream client")?,
+            client: builder.build().context("failed to build upstream client")?,
             token_url,
-            cache,
-            tracker,
+            cache: TokenCache::new(args.cache_max_entries, *args.cache_ttl, tracker),
         })
     }
 
     async fn forward_bypass(&self, method: Method, headers: HeaderMap, body: String) -> Response {
-        let req = self.build_upstream_request(method, headers, body);
-        let resp = forward_upstream(&self.upstream_client, req).await;
+        let resp = self.forward_upstream(method, headers, body).await;
         ([(X_TOKEN_CACHE, "BYPASS")], resp.map(Body::from)).into_response()
     }
 
-    async fn fetch_refresh_token(
+    async fn coalesce_refresh(self: Arc<Self>, headers: HeaderMap, body: String) -> Response {
+        let key = CacheKey::new(&headers, &body);
+        Span::current().record("key", field::display(key));
+
+        let proxy = Arc::clone(&self);
+        let (cache_status, resp) = self
+            .cache
+            .get_or_fetch(key, async move {
+                proxy.forward_upstream(Method::POST, headers, body).await
+            })
+            .await;
+
+        ([(X_TOKEN_CACHE, cache_status)], resp.map(Body::from)).into_response()
+    }
+
+    #[tracing::instrument(name = "upstream.token", level = "debug", skip_all)]
+    async fn forward_upstream(
         &self,
+        method: Method,
         headers: HeaderMap,
         body: String,
-    ) -> Result<axum::http::Response<Bytes>, axum::http::Response<Bytes>> {
-        let req = self.build_upstream_request(Method::POST, headers, body);
-        let resp = forward_upstream(&self.upstream_client, req).await;
-        if resp.status() == StatusCode::OK {
-            Ok(resp)
-        } else {
-            Err(resp)
+    ) -> axum::http::Response<Bytes> {
+        let req = self.build_upstream_request(method, headers, body);
+        let mut resp = match self.client.execute(req).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                let err = err.without_url();
+                tracing::error!(
+                    error = ?err,
+                    is_timeout = err.is_timeout(),
+                    is_connect = err.is_connect(),
+                    "upstream request failed"
+                );
+                return bad_gateway();
+            }
+        };
+
+        let status = resp.status();
+        for &h in HOP_BY_HOP {
+            resp.headers_mut().remove(h);
         }
+        resp.headers_mut().remove(X_TOKEN_CACHE);
+        let headers = std::mem::take(resp.headers_mut());
+
+        let Ok(body) = resp.bytes().await.map_err(|err| {
+            let err = err.without_url();
+            tracing::error!(
+                upstream_status = status.as_u16(),
+                error = ?err,
+                "upstream body read failed"
+            );
+        }) else {
+            return bad_gateway();
+        };
+
+        if status.is_server_error() {
+            tracing::warn!(
+                upstream_status = status.as_u16(),
+                "upstream returned server error"
+            );
+        } else if status.is_client_error() {
+            tracing::warn!(
+                upstream_status = status.as_u16(),
+                "upstream returned client error"
+            );
+        } else {
+            tracing::debug!(
+                upstream_status = status.as_u16(),
+                "upstream response received"
+            );
+        }
+
+        let mut out = axum::http::Response::new(body);
+        *out.status_mut() = status;
+        *out.headers_mut() = headers;
+        out
     }
 
     fn build_upstream_request(
@@ -116,12 +233,12 @@ impl AppState {
 }
 
 pub fn build_router(args: &Args, tracker: TaskTracker) -> anyhow::Result<Router> {
-    let state = Arc::new(AppState::new(args, tracker)?);
+    let proxy = Arc::new(TokenProxy::new(args, tracker)?);
     let token_router = Router::new()
         .route("/oauth2/token", post(post_token).options(options_token))
         .layer(DefaultBodyLimit::max(args.max_body_bytes))
         .layer(middleware::from_fn(trace_request))
-        .with_state(state);
+        .with_state(proxy);
 
     Ok(Router::new()
         .route("/healthz", get(async || "ok\n"))
@@ -146,14 +263,14 @@ async fn trace_request(req: Request, next: Next) -> Response {
     resp
 }
 
-async fn options_token(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    state
+async fn options_token(State(proxy): State<Arc<TokenProxy>>, headers: HeaderMap) -> Response {
+    proxy
         .forward_bypass(Method::OPTIONS, headers, String::new())
         .await
 }
 
 async fn post_token(
-    State(state): State<Arc<AppState>>,
+    State(proxy): State<Arc<TokenProxy>>,
     headers: HeaderMap,
     Form(params): Form<BTreeMap<String, String>>,
 ) -> Response {
@@ -161,101 +278,11 @@ async fn post_token(
         .extend_pairs(&params)
         .finish();
 
-    if !is_refresh_grant(&params) {
-        return state.forward_bypass(Method::POST, headers, body).await;
-    }
-
-    let key = CacheKey::new(&headers, &body);
-    Span::current().record("key", field::display(key));
-
-    // Detach into TaskTracker so a mid-flight client disconnect cannot cancel an in-flight
-    // single-use Kanidm refresh token rotation or trigger a duplicate upstream replay.
-    let join = state.tracker.clone().spawn(
-        async move {
-            match state
-                .cache
-                .entry(key)
-                .or_try_insert_with(state.fetch_refresh_token(headers, body))
-                .await
-            {
-                Ok(entry) => {
-                    let status = if entry.is_fresh() { "MISS" } else { "HIT" };
-                    (status, entry.into_value())
-                }
-                Err(err) => ("MISS", err.as_ref().clone()),
-            }
-        }
-        .in_current_span(),
-    );
-
-    let (cache_status, resp) = match join.await {
-        Ok(res) => res,
-        Err(err) => {
-            tracing::error!(error = %err, "detached refresh task failed");
-            ("MISS", bad_gateway())
-        }
-    };
-    ([(X_TOKEN_CACHE, cache_status)], resp.map(Body::from)).into_response()
-}
-
-#[tracing::instrument(name = "upstream.token", level = "debug", skip_all)]
-async fn forward_upstream(
-    client: &reqwest::Client,
-    req: reqwest::Request,
-) -> axum::http::Response<Bytes> {
-    let mut resp = match client.execute(req).await {
-        Ok(resp) => resp,
-        Err(err) => {
-            let err = err.without_url();
-            tracing::error!(
-                error = ?err,
-                is_timeout = err.is_timeout(),
-                is_connect = err.is_connect(),
-                "upstream request failed"
-            );
-            return bad_gateway();
-        }
-    };
-
-    let status = resp.status();
-    for &h in HOP_BY_HOP {
-        resp.headers_mut().remove(h);
-    }
-    resp.headers_mut().remove(X_TOKEN_CACHE);
-    let headers = std::mem::take(resp.headers_mut());
-
-    let Ok(body) = resp.bytes().await.map_err(|err| {
-        let err = err.without_url();
-        tracing::error!(
-            upstream_status = status.as_u16(),
-            error = ?err,
-            "upstream body read failed"
-        );
-    }) else {
-        return bad_gateway();
-    };
-
-    if status.is_server_error() {
-        tracing::warn!(
-            upstream_status = status.as_u16(),
-            "upstream returned server error"
-        );
-    } else if status.is_client_error() {
-        tracing::warn!(
-            upstream_status = status.as_u16(),
-            "upstream returned client error"
-        );
+    if is_refresh_grant(&params) {
+        proxy.coalesce_refresh(headers, body).await
     } else {
-        tracing::debug!(
-            upstream_status = status.as_u16(),
-            "upstream response received"
-        );
+        proxy.forward_bypass(Method::POST, headers, body).await
     }
-
-    let mut out = axum::http::Response::new(body);
-    *out.status_mut() = status;
-    *out.headers_mut() = headers;
-    out
 }
 
 fn bad_gateway() -> axum::http::Response<Bytes> {
