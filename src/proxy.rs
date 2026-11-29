@@ -1,57 +1,57 @@
 use crate::args::Args;
 use anyhow::Context;
-use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::http::request::Parts;
+use axum::http::{HeaderName, HeaderValue, Request, StatusCode, Uri, header};
 use axum::response::Response;
 use axum::routing::{get, post};
+use axum::{Form, Router};
 use moka::future::Cache;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::task::TaskTracker;
 use tracing::{Instrument, Span, field};
-use url::Url;
 
 const X_TOKEN_CACHE: HeaderName = HeaderName::from_static("x-token-cache");
 
-#[derive(Clone)]
-struct CachedResponse {
-    status: StatusCode,
-    headers: HeaderMap,
-    body: Bytes,
-}
-
-impl CachedResponse {
-    fn to_response(&self, cache_status: &'static str) -> Response {
-        let mut resp = Response::new(Body::from(self.body.clone()));
-        *resp.status_mut() = self.status;
-        *resp.headers_mut() = self.headers.clone();
-        resp.headers_mut()
-            .insert(X_TOKEN_CACHE, HeaderValue::from_static(cache_status));
-        resp
-    }
-}
+const HOP_BY_HOP: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "trailers",
+    "transfer-encoding",
+    "upgrade",
+    "content-length",
+];
 
 enum UpstreamFailure {
-    Status(CachedResponse),
+    Status(axum::http::Response<Bytes>),
     Transport,
 }
 
 pub struct AppState {
     upstream_client: reqwest::Client,
-    token_endpoint: Url,
+    token_uri: Uri,
     upstream_host: Option<HeaderValue>,
     max_body_bytes: usize,
-    cache: Cache<[u8; 32], Arc<CachedResponse>>,
+    cache: Cache<[u8; 32], axum::http::Response<Bytes>>,
     tracker: TaskTracker,
 }
 
 impl AppState {
     pub fn new(args: &Args, tracker: TaskTracker) -> anyhow::Result<Self> {
-        let token_endpoint = args.token_endpoint_url()?;
+        let token_uri: Uri = args
+            .token_endpoint_url()?
+            .as_str()
+            .parse()
+            .context("invalid upstream token URI")?;
 
         let mut builder = reqwest::Client::builder()
             .https_only(args.upstream_url.scheme() == "https")
@@ -70,7 +70,7 @@ impl AppState {
 
         Ok(Self {
             upstream_client: builder.build().context("failed to build upstream client")?,
-            token_endpoint,
+            token_uri,
             upstream_host: args.upstream_host.clone(),
             max_body_bytes: args.max_body_bytes,
             cache,
@@ -86,7 +86,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/healthz",
             get(|| async { ([(header::CONTENT_TYPE, "text/plain")], "ok\n") }),
         )
-        .route("/oauth2/token", post(handle_token).options(handle_token))
+        .route("/oauth2/token", post(post_token).options(options_token))
         .layer(DefaultBodyLimit::max(max_body))
         .with_state(state)
 }
@@ -94,22 +94,40 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 #[tracing::instrument(
     name = "oauth2.token",
     skip_all,
-    fields(%method, key = field::Empty, cache = field::Empty, status = field::Empty)
+    fields(method = "OPTIONS", cache = "BYPASS", status = field::Empty)
 )]
-async fn handle_token(
+async fn options_token(
     State(state): State<Arc<AppState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    method: Method,
-    headers: HeaderMap,
-    body: Bytes,
+    parts: Parts,
+) -> Response {
+    let req = build_upstream_request(&state, peer.ip(), parts, String::new());
+    let resp = match forward_upstream(&state.upstream_client, req).await {
+        Ok(resp) => with_cache_header(resp, "BYPASS"),
+        Err(()) => bad_gateway("BYPASS"),
+    };
+    Span::current().record("status", resp.status().as_u16());
+    resp
+}
+
+#[tracing::instrument(
+    name = "oauth2.token",
+    skip_all,
+    fields(method = "POST", key = field::Empty, cache = field::Empty, status = field::Empty)
+)]
+async fn post_token(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    parts: Parts,
+    Form(params): Form<BTreeMap<String, String>>,
 ) -> Response {
     let span = Span::current();
-    let upstream_headers =
-        build_upstream_headers(&headers, state.upstream_host.as_ref(), peer.ip());
 
-    if method != Method::POST || !is_refresh_grant(&headers, &body) {
-        let resp = match forward_upstream(&state, method, upstream_headers, body).await {
-            Ok(resp) => resp.to_response("BYPASS"),
+    if !is_refresh_grant(&params) {
+        let body = encode_form(&params);
+        let req = build_upstream_request(&state, peer.ip(), parts, body);
+        let resp = match forward_upstream(&state.upstream_client, req).await {
+            Ok(resp) => with_cache_header(resp, "BYPASS"),
             Err(()) => bad_gateway("BYPASS"),
         };
         span.record("cache", "BYPASS");
@@ -117,13 +135,15 @@ async fn handle_token(
         return resp;
     }
 
-    let origin = headers
+    let origin = parts
+        .headers
         .get(header::ORIGIN)
         .map_or(&[][..], HeaderValue::as_bytes);
-    let auth = headers
+    let auth = parts
+        .headers
         .get(header::AUTHORIZATION)
         .map_or(&[][..], HeaderValue::as_bytes);
-    let key = compute_cache_key(origin, auth, &body);
+    let key = compute_cache_key(origin, auth, &params);
     let key_id = format!("{:02x}{:02x}{:02x}{:02x}", key[0], key[1], key[2], key[3]);
     span.record("key", &key_id);
 
@@ -136,9 +156,10 @@ async fn handle_token(
                 .cache
                 .entry(key)
                 .or_try_insert_with(async {
-                    match forward_upstream(&task_state, Method::POST, upstream_headers, body).await
-                    {
-                        Ok(resp) if resp.status == StatusCode::OK => Ok(Arc::new(resp)),
+                    let body = encode_form(&params);
+                    let req = build_upstream_request(&task_state, peer.ip(), parts, body);
+                    match forward_upstream(&task_state.upstream_client, req).await {
+                        Ok(resp) if resp.status() == StatusCode::OK => Ok(resp),
                         Ok(non_ok) => Err(UpstreamFailure::Status(non_ok)),
                         Err(()) => Err(UpstreamFailure::Transport),
                     }
@@ -151,10 +172,10 @@ async fn handle_token(
     let (cache_status, resp) = match join.await {
         Ok(Ok(entry)) => {
             let status = if entry.is_fresh() { "MISS" } else { "HIT" };
-            (status, entry.into_value().to_response(status))
+            (status, with_cache_header(entry.into_value(), status))
         }
         Ok(Err(err)) => match err.as_ref() {
-            UpstreamFailure::Status(resp) => ("MISS", resp.to_response("MISS")),
+            UpstreamFailure::Status(resp) => ("MISS", with_cache_header(resp.clone(), "MISS")),
             UpstreamFailure::Transport => ("MISS", bad_gateway("MISS")),
         },
         Err(_) => ("MISS", bad_gateway("MISS")),
@@ -167,34 +188,84 @@ async fn handle_token(
 
 #[tracing::instrument(name = "upstream.token", skip_all, fields(status = field::Empty))]
 async fn forward_upstream(
-    state: &AppState,
-    method: Method,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<CachedResponse, ()> {
-    let resp = state
-        .upstream_client
-        .request(method, state.token_endpoint.clone())
-        .headers(headers)
-        .body(body)
-        .send()
-        .await
-        .map_err(|err| {
-            tracing::error!(error = %err.without_url(), "Upstream request failed");
-        })?;
+    client: &reqwest::Client,
+    req: reqwest::Request,
+) -> Result<axum::http::Response<Bytes>, ()> {
+    let mut resp = client.execute(req).await.map_err(|err| {
+        tracing::error!(error = %err.without_url(), "Upstream request failed");
+    })?;
 
     let status = resp.status();
     Span::current().record("status", status.as_u16());
-    let headers = sanitize_response_headers(resp.headers());
+    for &h in HOP_BY_HOP {
+        resp.headers_mut().remove(h);
+    }
+    resp.headers_mut().remove(X_TOKEN_CACHE);
+    let headers = std::mem::take(resp.headers_mut());
+
     let body = resp.bytes().await.map_err(|err| {
         tracing::error!(error = %err.without_url(), "Upstream body read failed");
     })?;
 
-    Ok(CachedResponse {
-        status,
-        headers,
-        body,
-    })
+    let mut out = axum::http::Response::new(body);
+    *out.status_mut() = status;
+    *out.headers_mut() = headers;
+    Ok(out)
+}
+
+fn build_upstream_request(
+    state: &AppState,
+    peer_ip: IpAddr,
+    mut parts: Parts,
+    body: String,
+) -> reqwest::Request {
+    parts.uri = state.token_uri.clone();
+    for &h in HOP_BY_HOP {
+        parts.headers.remove(h);
+    }
+    parts.headers.remove(header::HOST);
+    parts.headers.remove(header::ACCEPT_ENCODING);
+
+    if let Some(ref host) = state.upstream_host {
+        parts.headers.insert(header::HOST, host.clone());
+    }
+
+    let xff = match parts
+        .headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(existing) => format!("{existing}, {peer_ip}"),
+        None => peer_ip.to_string(),
+    };
+    if let Ok(v) = HeaderValue::from_str(&xff) {
+        parts.headers.insert("x-forwarded-for", v);
+    }
+    parts
+        .headers
+        .entry("x-forwarded-proto")
+        .or_insert_with(|| HeaderValue::from_static("https"));
+
+    Request::from_parts(parts, body)
+        .try_into()
+        .expect("validated upstream token URI")
+}
+
+fn encode_form(params: &BTreeMap<String, String>) -> String {
+    url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(params)
+        .finish()
+}
+
+fn with_cache_header(
+    mut resp: axum::http::Response<Bytes>,
+    cache_status: &'static str,
+) -> Response {
+    resp.headers_mut()
+        .insert(X_TOKEN_CACHE, HeaderValue::from_static(cache_status));
+    resp.map(Body::from)
 }
 
 fn bad_gateway(cache_status: &'static str) -> Response {
@@ -205,114 +276,27 @@ fn bad_gateway(cache_status: &'static str) -> Response {
     resp
 }
 
-fn compute_cache_key(origin: &[u8], authorization: &[u8], body: &[u8]) -> [u8; 32] {
+fn compute_cache_key(
+    origin: &[u8],
+    authorization: &[u8],
+    params: &BTreeMap<String, String>,
+) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    for part in [origin, authorization, body] {
+    for part in [origin, authorization] {
         hasher.update((part.len() as u64).to_le_bytes());
         hasher.update(part);
+    }
+    hasher.update((params.len() as u64).to_le_bytes());
+    for (k, v) in params {
+        hasher.update((k.len() as u64).to_le_bytes());
+        hasher.update(k.as_bytes());
+        hasher.update((v.len() as u64).to_le_bytes());
+        hasher.update(v.as_bytes());
     }
     hasher.finalize().into()
 }
 
-fn is_refresh_grant(headers: &HeaderMap, body: &[u8]) -> bool {
-    if let Some(ct) = headers.get(header::CONTENT_TYPE) {
-        let media = ct
-            .as_bytes()
-            .split(|&b| b == b';')
-            .next()
-            .unwrap_or_default()
-            .trim_ascii();
-        if !media.is_empty() && !media.eq_ignore_ascii_case(b"application/x-www-form-urlencoded") {
-            return false;
-        }
-    }
-
-    let mut is_refresh = false;
-    let mut grant_count = 0;
-    let mut has_token = false;
-    let mut token_count = 0;
-
-    for (k, v) in url::form_urlencoded::parse(body) {
-        match &*k {
-            "grant_type" => {
-                grant_count += 1;
-                is_refresh = v == "refresh_token";
-            }
-            "refresh_token" => {
-                token_count += 1;
-                has_token = !v.is_empty();
-            }
-            _ => {}
-        }
-    }
-
-    grant_count == 1 && is_refresh && token_count == 1 && has_token
-}
-
-fn is_hop_by_hop(name: &HeaderName) -> bool {
-    matches!(
-        name.as_str(),
-        "connection"
-            | "keep-alive"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "te"
-            | "trailer"
-            | "trailers"
-            | "transfer-encoding"
-            | "upgrade"
-    )
-}
-
-fn build_upstream_headers(
-    incoming: &HeaderMap,
-    upstream_host: Option<&HeaderValue>,
-    peer_ip: IpAddr,
-) -> HeaderMap {
-    let mut out = HeaderMap::with_capacity(incoming.len() + 3);
-    let mut xff = String::new();
-
-    for (name, val) in incoming {
-        if is_hop_by_hop(name)
-            || matches!(name.as_str(), "host" | "content-length" | "accept-encoding")
-        {
-            continue;
-        }
-        if name == "x-forwarded-for" {
-            if let Ok(s) = val.to_str()
-                && !s.trim().is_empty()
-            {
-                if !xff.is_empty() {
-                    xff.push_str(", ");
-                }
-                xff.push_str(s.trim());
-            }
-            continue;
-        }
-        out.append(name.clone(), val.clone());
-    }
-
-    if let Some(host) = upstream_host {
-        out.insert(header::HOST, host.clone());
-    }
-    if !xff.is_empty() {
-        xff.push_str(", ");
-    }
-    xff.push_str(&peer_ip.to_string());
-    if let Ok(v) = HeaderValue::from_str(&xff) {
-        out.insert("x-forwarded-for", v);
-    }
-    out.entry("x-forwarded-proto")
-        .or_insert_with(|| HeaderValue::from_static("https"));
-    out
-}
-
-fn sanitize_response_headers(upstream: &HeaderMap) -> HeaderMap {
-    upstream
-        .iter()
-        .filter(|(name, _)| {
-            !is_hop_by_hop(name) && *name != header::CONTENT_LENGTH && *name != X_TOKEN_CACHE
-        })
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect()
+fn is_refresh_grant(params: &BTreeMap<String, String>) -> bool {
+    params.get("grant_type").map(String::as_str) == Some("refresh_token")
+        && params.get("refresh_token").is_some_and(|t| !t.is_empty())
 }

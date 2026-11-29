@@ -191,10 +191,22 @@ impl Harness {
     }
 }
 
+fn form_client() -> reqwest::Client {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/x-www-form-urlencoded"),
+    );
+    reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .unwrap()
+}
+
 #[tokio::test]
 async fn test_10_way_concurrent_stampede() {
     let h = Harness::start(Duration::from_millis(25), 10, 65536).await;
-    let client = reqwest::Client::new();
+    let client = form_client();
     let url = h.token_url();
 
     let start = Instant::now();
@@ -245,7 +257,7 @@ async fn test_10_way_concurrent_stampede() {
 #[tokio::test]
 async fn test_trailing_hit_and_ttl_expiration() {
     let h = Harness::start(Duration::ZERO, 1, 65536).await;
-    let client = reqwest::Client::new();
+    let client = form_client();
     let url = h.token_url();
 
     let r1 = client
@@ -288,10 +300,10 @@ async fn test_trailing_hit_and_ttl_expiration() {
 #[tokio::test]
 async fn test_grant_bypass() {
     let h = Harness::start(Duration::from_millis(15), 10, 65536).await;
-    let client = reqwest::Client::new();
+    let client = form_client();
     let url = h.token_url();
 
-    let (r1, r2) = tokio::join!(
+    let (r1, r2, r3) = tokio::join!(
         client
             .post(&url)
             .body("grant_type=authorization_code&code=abc")
@@ -299,11 +311,16 @@ async fn test_grant_bypass() {
         client
             .post(&url)
             .body("grant_type=authorization_code&code=abc")
+            .send(),
+        reqwest::Client::new()
+            .post(&url)
+            .body("grant_type=refresh_token&refresh_token=missing_ct")
             .send(),
     );
-    let (r1, r2) = (r1.unwrap(), r2.unwrap());
+    let (r1, r2, r3) = (r1.unwrap(), r2.unwrap(), r3.unwrap());
     assert_eq!(r1.headers().get("x-token-cache").unwrap(), "BYPASS");
     assert_eq!(r2.headers().get("x-token-cache").unwrap(), "BYPASS");
+    assert_eq!(r3.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
     assert_eq!(h.upstream.call_count.load(Ordering::SeqCst), 2);
 
     h.stop().await;
@@ -312,7 +329,7 @@ async fn test_grant_bypass() {
 #[tokio::test]
 async fn test_credential_and_origin_isolation() {
     let h = Harness::start(Duration::from_millis(15), 10, 65536).await;
-    let client = reqwest::Client::new();
+    let client = form_client();
     let url = h.token_url();
 
     let (r1, r2, r3) = tokio::join!(
@@ -348,7 +365,7 @@ async fn test_credential_and_origin_isolation() {
 #[tokio::test]
 async fn test_error_non_caching() {
     let h = Harness::start(Duration::ZERO, 10, 65536).await;
-    let client = reqwest::Client::new();
+    let client = form_client();
     let url = h.token_url();
 
     for expected_calls in [1, 2] {
@@ -371,11 +388,17 @@ async fn test_client_abort_resilience() {
     let h = Harness::start(Duration::from_millis(50), 10, 65536).await;
     let url = h.token_url();
 
+    let mut default_headers = HeaderMap::new();
+    default_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/x-www-form-urlencoded; charset=UTF-8"),
+    );
     let aborting = reqwest::Client::builder()
+        .default_headers(default_headers)
         .timeout(Duration::from_millis(10))
         .build()
         .unwrap();
-    let client = reqwest::Client::new();
+    let client = form_client();
 
     let u1 = url.clone();
     let c1 = tokio::spawn(async move {
@@ -451,6 +474,10 @@ async fn test_routes_limits_and_headers() {
 
     let ok = client
         .post(h.token_url())
+        .header(
+            header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded; charset=utf-8",
+        )
         .header(header::ACCEPT_ENCODING, "gzip")
         .header("x-forwarded-for", "198.51.100.1")
         .body("grant_type=refresh_token&refresh_token=rt_hdr")
@@ -473,7 +500,7 @@ async fn test_routes_limits_and_headers() {
         );
     }
 
-    let big = client
+    let big = form_client()
         .post(h.token_url())
         .body("x".repeat(256))
         .send()
