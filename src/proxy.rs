@@ -236,6 +236,8 @@ fn compute_cache_key(origin: &[u8], authorization: &[u8], body: &[u8]) -> [u8; 3
 }
 
 fn is_refresh_grant(params: &BTreeMap<String, String>) -> bool {
-    params.get("grant_type").map(String::as_str) == Some("refresh_token")
+    params
+        .get("grant_type")
+        .is_some_and(|g| g == "refresh_token")
         && params.get("refresh_token").is_some_and(|t| !t.is_empty())
 }
