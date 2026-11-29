@@ -10,8 +10,9 @@ use moka::future::Cache;
 use sha2::{Digest, Sha256};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio_util::task::TaskTracker;
+use tracing::{Instrument, Span, field};
 use url::Url;
 
 const X_TOKEN_CACHE: HeaderName = HeaderName::from_static("x-token-cache");
@@ -90,6 +91,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
+#[tracing::instrument(
+    name = "oauth2.token",
+    skip_all,
+    fields(%method, key = field::Empty, cache = field::Empty, status = field::Empty)
+)]
 async fn handle_token(
     State(state): State<Arc<AppState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -97,23 +103,17 @@ async fn handle_token(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let start = Instant::now();
+    let span = Span::current();
     let upstream_headers =
         build_upstream_headers(&headers, state.upstream_host.as_ref(), peer.ip());
 
     if method != Method::POST || !is_refresh_grant(&headers, &body) {
-        let resp =
-            match forward_upstream(&state, method.clone(), upstream_headers, body, None).await {
-                Ok(resp) => resp.to_response("BYPASS"),
-                Err(()) => bad_gateway("BYPASS"),
-            };
-        tracing::info!(
-            %method,
-            cache = "BYPASS",
-            status = resp.status().as_u16(),
-            elapsed_ms = start.elapsed().as_millis() as u64,
-            "Handled token request"
-        );
+        let resp = match forward_upstream(&state, method, upstream_headers, body).await {
+            Ok(resp) => resp.to_response("BYPASS"),
+            Err(()) => bad_gateway("BYPASS"),
+        };
+        span.record("cache", "BYPASS");
+        span.record("status", resp.status().as_u16());
         return resp;
     }
 
@@ -125,32 +125,28 @@ async fn handle_token(
         .map_or(&[][..], HeaderValue::as_bytes);
     let key = compute_cache_key(origin, auth, &body);
     let key_id = format!("{:02x}{:02x}{:02x}{:02x}", key[0], key[1], key[2], key[3]);
+    span.record("key", &key_id);
 
     // Detach into TaskTracker so a mid-flight client disconnect cannot cancel an in-flight
     // single-use Kanidm refresh token rotation or trigger a duplicate upstream replay.
     let task_state = Arc::clone(&state);
-    let task_key = key_id.clone();
-    let join = state.tracker.spawn(async move {
-        task_state
-            .cache
-            .entry(key)
-            .or_try_insert_with(async {
-                match forward_upstream(
-                    &task_state,
-                    Method::POST,
-                    upstream_headers,
-                    body,
-                    Some(&task_key),
-                )
+    let join = state.tracker.spawn(
+        async move {
+            task_state
+                .cache
+                .entry(key)
+                .or_try_insert_with(async {
+                    match forward_upstream(&task_state, Method::POST, upstream_headers, body).await
+                    {
+                        Ok(resp) if resp.status == StatusCode::OK => Ok(Arc::new(resp)),
+                        Ok(non_ok) => Err(UpstreamFailure::Status(non_ok)),
+                        Err(()) => Err(UpstreamFailure::Transport),
+                    }
+                })
                 .await
-                {
-                    Ok(resp) if resp.status == StatusCode::OK => Ok(Arc::new(resp)),
-                    Ok(non_ok) => Err(UpstreamFailure::Status(non_ok)),
-                    Err(()) => Err(UpstreamFailure::Transport),
-                }
-            })
-            .await
-    });
+        }
+        .instrument(span.clone()),
+    );
 
     let (cache_status, resp) = match join.await {
         Ok(Ok(entry)) => {
@@ -164,36 +160,17 @@ async fn handle_token(
         Err(_) => ("MISS", bad_gateway("MISS")),
     };
 
-    let status = resp.status().as_u16();
-    let elapsed_ms = start.elapsed().as_millis() as u64;
-    if resp.status().is_success() {
-        tracing::info!(
-            %method,
-            key = %key_id,
-            cache = cache_status,
-            status,
-            elapsed_ms,
-            "Handled refresh_token request"
-        );
-    } else {
-        tracing::warn!(
-            %method,
-            key = %key_id,
-            cache = cache_status,
-            status,
-            elapsed_ms,
-            "Handled failed refresh_token request"
-        );
-    }
+    span.record("cache", cache_status);
+    span.record("status", resp.status().as_u16());
     resp
 }
 
+#[tracing::instrument(name = "upstream.token", skip_all, fields(status = field::Empty))]
 async fn forward_upstream(
     state: &AppState,
     method: Method,
     headers: HeaderMap,
     body: Bytes,
-    key_id: Option<&str>,
 ) -> Result<CachedResponse, ()> {
     let resp = state
         .upstream_client
@@ -203,13 +180,14 @@ async fn forward_upstream(
         .send()
         .await
         .map_err(|err| {
-            tracing::error!(key = key_id.unwrap_or("-"), error = %err.without_url(), "Upstream request failed");
+            tracing::error!(error = %err.without_url(), "Upstream request failed");
         })?;
 
     let status = resp.status();
+    Span::current().record("status", status.as_u16());
     let headers = sanitize_response_headers(resp.headers());
     let body = resp.bytes().await.map_err(|err| {
-        tracing::error!(key = key_id.unwrap_or("-"), error = %err.without_url(), "Upstream body read failed");
+        tracing::error!(error = %err.without_url(), "Upstream body read failed");
     })?;
 
     Ok(CachedResponse {
