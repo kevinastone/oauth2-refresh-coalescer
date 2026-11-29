@@ -67,6 +67,43 @@ impl AppState {
             tracker,
         })
     }
+
+    async fn forward_bypass(&self, parts: Parts, body: String) -> Response {
+        let req = self.build_upstream_request(parts, body);
+        let resp = forward_upstream(&self.upstream_client, req).await;
+        finish_response(resp, "BYPASS")
+    }
+
+    async fn fetch_refresh_token(
+        &self,
+        parts: Parts,
+        body: String,
+    ) -> Result<axum::http::Response<Bytes>, axum::http::Response<Bytes>> {
+        let req = self.build_upstream_request(parts, body);
+        let resp = forward_upstream(&self.upstream_client, req).await;
+        if resp.status() == StatusCode::OK {
+            Ok(resp)
+        } else {
+            Err(resp)
+        }
+    }
+
+    fn build_upstream_request(&self, mut parts: Parts, body: String) -> reqwest::Request {
+        parts.uri = self.token_uri.clone();
+        for &h in HOP_BY_HOP {
+            parts.headers.remove(h);
+        }
+        parts.headers.remove(header::HOST);
+        parts.headers.remove(header::ACCEPT_ENCODING);
+
+        if let Some(ref host) = self.upstream_host {
+            parts.headers.insert(header::HOST, host.clone());
+        }
+
+        Request::from_parts(parts, body)
+            .try_into()
+            .expect("validated upstream token URI")
+    }
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
@@ -87,7 +124,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     fields(method = "OPTIONS", cache = field::Empty, status = field::Empty)
 )]
 async fn options_token(State(state): State<Arc<AppState>>, parts: Parts) -> Response {
-    forward_bypass(&state, parts, String::new()).await
+    state.forward_bypass(parts, String::new()).await
 }
 
 #[tracing::instrument(
@@ -105,51 +142,34 @@ async fn post_token(
         .finish();
 
     if !is_refresh_grant(&params) {
-        return forward_bypass(&state, parts, body).await;
+        return state.forward_bypass(parts, body).await;
     }
 
-    let span = Span::current();
     let key = CacheKey::new(&parts.headers, &body);
-    span.record("key", field::display(key));
+    Span::current().record("key", field::display(key));
 
     // Detach into TaskTracker so a mid-flight client disconnect cannot cancel an in-flight
     // single-use Kanidm refresh token rotation or trigger a duplicate upstream replay.
-    let task_state = Arc::clone(&state);
-    let join = state.tracker.spawn(
+    let join = state.tracker.clone().spawn(
         async move {
-            task_state
+            match state
                 .cache
                 .entry(key)
-                .or_try_insert_with(async {
-                    let req = build_upstream_request(&task_state, parts, body);
-                    let resp = forward_upstream(&task_state.upstream_client, req).await;
-                    if resp.status() == StatusCode::OK {
-                        Ok(resp)
-                    } else {
-                        Err(resp)
-                    }
-                })
+                .or_try_insert_with(state.fetch_refresh_token(parts, body))
                 .await
+            {
+                Ok(entry) => {
+                    let status = if entry.is_fresh() { "MISS" } else { "HIT" };
+                    (status, entry.into_value())
+                }
+                Err(err) => ("MISS", err.as_ref().clone()),
+            }
         }
-        .instrument(span.clone()),
+        .in_current_span(),
     );
 
-    let (cache_status, cached) = match join.await {
-        Ok(Ok(entry)) => {
-            let s = if entry.is_fresh() { "MISS" } else { "HIT" };
-            (s, entry.into_value())
-        }
-        Ok(Err(err)) => ("MISS", err.as_ref().clone()),
-        Err(_) => ("MISS", bad_gateway()),
-    };
-
-    finish_response(cached, cache_status)
-}
-
-async fn forward_bypass(state: &AppState, parts: Parts, body: String) -> Response {
-    let req = build_upstream_request(state, parts, body);
-    let resp = forward_upstream(&state.upstream_client, req).await;
-    finish_response(resp, "BYPASS")
+    let (cache_status, resp) = join.await.unwrap_or_else(|_| ("MISS", bad_gateway()));
+    finish_response(resp, cache_status)
 }
 
 #[tracing::instrument(name = "upstream.token", skip_all, fields(status = field::Empty))]
@@ -183,23 +203,6 @@ async fn forward_upstream(
     *out.status_mut() = status;
     *out.headers_mut() = headers;
     out
-}
-
-fn build_upstream_request(state: &AppState, mut parts: Parts, body: String) -> reqwest::Request {
-    parts.uri = state.token_uri.clone();
-    for &h in HOP_BY_HOP {
-        parts.headers.remove(h);
-    }
-    parts.headers.remove(header::HOST);
-    parts.headers.remove(header::ACCEPT_ENCODING);
-
-    if let Some(ref host) = state.upstream_host {
-        parts.headers.insert(header::HOST, host.clone());
-    }
-
-    Request::from_parts(parts, body)
-        .try_into()
-        .expect("validated upstream token URI")
 }
 
 fn finish_response(mut resp: axum::http::Response<Bytes>, cache_status: &'static str) -> Response {
