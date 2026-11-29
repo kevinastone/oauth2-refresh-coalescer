@@ -1,7 +1,7 @@
 use crate::args::Args;
 use anyhow::Context;
 use axum::body::{Body, Bytes};
-use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderName, HeaderValue, Request, StatusCode, Uri, header};
 use axum::response::Response;
@@ -10,7 +10,6 @@ use axum::{Form, Router};
 use moka::future::Cache;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::task::TaskTracker;
@@ -96,12 +95,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     skip_all,
     fields(method = "OPTIONS", cache = "BYPASS", status = field::Empty)
 )]
-async fn options_token(
-    State(state): State<Arc<AppState>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    parts: Parts,
-) -> Response {
-    let req = build_upstream_request(&state, peer.ip(), parts, String::new());
+async fn options_token(State(state): State<Arc<AppState>>, parts: Parts) -> Response {
+    let req = build_upstream_request(&state, parts, String::new());
     let resp = match forward_upstream(&state.upstream_client, req).await {
         Ok(resp) => with_cache_header(resp, "BYPASS"),
         Err(()) => bad_gateway("BYPASS"),
@@ -117,7 +112,6 @@ async fn options_token(
 )]
 async fn post_token(
     State(state): State<Arc<AppState>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     parts: Parts,
     Form(params): Form<BTreeMap<String, String>>,
 ) -> Response {
@@ -125,7 +119,7 @@ async fn post_token(
 
     if !is_refresh_grant(&params) {
         let body = encode_form(&params);
-        let req = build_upstream_request(&state, peer.ip(), parts, body);
+        let req = build_upstream_request(&state, parts, body);
         let resp = match forward_upstream(&state.upstream_client, req).await {
             Ok(resp) => with_cache_header(resp, "BYPASS"),
             Err(()) => bad_gateway("BYPASS"),
@@ -157,7 +151,7 @@ async fn post_token(
                 .entry(key)
                 .or_try_insert_with(async {
                     let body = encode_form(&params);
-                    let req = build_upstream_request(&task_state, peer.ip(), parts, body);
+                    let req = build_upstream_request(&task_state, parts, body);
                     match forward_upstream(&task_state.upstream_client, req).await {
                         Ok(resp) if resp.status() == StatusCode::OK => Ok(resp),
                         Ok(non_ok) => Err(UpstreamFailure::Status(non_ok)),
@@ -213,12 +207,7 @@ async fn forward_upstream(
     Ok(out)
 }
 
-fn build_upstream_request(
-    state: &AppState,
-    peer_ip: IpAddr,
-    mut parts: Parts,
-    body: String,
-) -> reqwest::Request {
+fn build_upstream_request(state: &AppState, mut parts: Parts, body: String) -> reqwest::Request {
     parts.uri = state.token_uri.clone();
     for &h in HOP_BY_HOP {
         parts.headers.remove(h);
@@ -229,24 +218,6 @@ fn build_upstream_request(
     if let Some(ref host) = state.upstream_host {
         parts.headers.insert(header::HOST, host.clone());
     }
-
-    let xff = match parts
-        .headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(existing) => format!("{existing}, {peer_ip}"),
-        None => peer_ip.to_string(),
-    };
-    if let Ok(v) = HeaderValue::from_str(&xff) {
-        parts.headers.insert("x-forwarded-for", v);
-    }
-    parts
-        .headers
-        .entry("x-forwarded-proto")
-        .or_insert_with(|| HeaderValue::from_static("https"));
 
     Request::from_parts(parts, body)
         .try_into()

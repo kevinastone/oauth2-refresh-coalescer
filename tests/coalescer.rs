@@ -480,6 +480,7 @@ async fn test_routes_limits_and_headers() {
         )
         .header(header::ACCEPT_ENCODING, "gzip")
         .header("x-forwarded-for", "198.51.100.1")
+        .header("x-forwarded-proto", "https")
         .body("grant_type=refresh_token&refresh_token=rt_hdr")
         .send()
         .await
@@ -491,13 +492,7 @@ async fn test_routes_limits_and_headers() {
         assert_eq!(seen.get(header::HOST).unwrap(), "idm.k8s.kevinastone.com");
         assert!(!seen.contains_key(header::ACCEPT_ENCODING));
         assert_eq!(seen.get("x-forwarded-proto").unwrap(), "https");
-        assert!(
-            seen.get("x-forwarded-for")
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .starts_with("198.51.100.1, 127.0.0.1")
-        );
+        assert_eq!(seen.get("x-forwarded-for").unwrap(), "198.51.100.1");
     }
 
     let big = form_client()

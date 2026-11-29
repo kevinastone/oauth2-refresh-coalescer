@@ -1,6 +1,5 @@
 use anyhow::Context;
 use std::future::Future;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -38,13 +37,10 @@ pub async fn run_with_listener(
     let state = Arc::new(proxy::AppState::new(&args, tracker.clone())?);
     let app = proxy::build_router(state);
 
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown)
-    .await
-    .context("HTTP server error")?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await
+        .context("HTTP server error")?;
 
     tracker.close();
     let _ = tokio::time::timeout(drain_timeout, tracker.wait()).await;
