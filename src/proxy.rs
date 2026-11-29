@@ -121,10 +121,7 @@ impl AppState {
 pub fn build_router(state: Arc<AppState>) -> Router {
     let max_body = state.max_body_bytes;
     Router::new()
-        .route(
-            "/healthz",
-            get(|| async { ([(header::CONTENT_TYPE, "text/plain")], "ok\n") }),
-        )
+        .route("/healthz", get(async || "ok\n"))
         .route("/oauth2/token", post(post_token).options(options_token))
         .layer(DefaultBodyLimit::max(max_body))
         .with_state(state)
