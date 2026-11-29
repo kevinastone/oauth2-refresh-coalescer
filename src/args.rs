@@ -1,17 +1,14 @@
-use axum::http::HeaderValue;
+use axum::http::{HeaderValue, Uri};
 use clap::Parser;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::SocketAddr;
 use std::time::Duration;
 use url::Url;
-
-const DEFAULT_LISTEN_ADDR: SocketAddr =
-    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 8080));
 
 #[derive(Parser, Debug, Clone)]
 #[command(author, version, about, long_about = None)]
 pub struct Args {
     /// Bind address for HTTP traffic and /healthz
-    #[arg(long, env = "LISTEN_ADDR", default_value_t = DEFAULT_LISTEN_ADDR)]
+    #[arg(long, env = "LISTEN_ADDR", default_value = "0.0.0.0:8080")]
     pub listen_addr: SocketAddr,
 
     /// Base upstream URL, e.g. https://kanidm.kanidm.svc.cluster.local:8443
@@ -52,22 +49,20 @@ impl Args {
         Duration::from_secs(self.upstream_timeout_secs)
     }
 
-    pub fn token_endpoint_url(&self) -> anyhow::Result<Url> {
-        let mut base = self.upstream_url.clone();
-        if !base.path().ends_with('/') {
-            base.set_path(&format!("{}/", base.path()));
-        }
-        Ok(base.join("oauth2/token")?)
+    pub fn token_uri(&self) -> anyhow::Result<Uri> {
+        let mut url = self.upstream_url.clone();
+        url.path_segments_mut()
+            .map_err(|()| anyhow::anyhow!("upstream URL cannot be a base"))?
+            .pop_if_empty()
+            .extend(["oauth2", "token"]);
+        Ok(url.as_str().parse()?)
     }
 }
 
 fn parse_upstream_url(raw: &str) -> Result<Url, String> {
     let url = Url::parse(raw).map_err(|e| format!("invalid URL '{raw}': {e}"))?;
-    if !matches!(url.scheme(), "https" | "http") || !url.has_host() {
-        return Err(format!("expected http(s) URL with host, got '{raw}'"));
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err("upstream URL must not embed credentials".to_string());
+    if !matches!(url.scheme(), "https" | "http") {
+        return Err(format!("expected http(s) URL, got '{raw}'"));
     }
     Ok(url)
 }

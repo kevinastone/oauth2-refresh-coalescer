@@ -46,11 +46,7 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(args: &Args, tracker: TaskTracker) -> anyhow::Result<Self> {
-        let token_uri: Uri = args
-            .token_endpoint_url()?
-            .as_str()
-            .parse()
-            .context("invalid upstream token URI")?;
+        let token_uri = args.token_uri()?;
 
         let mut builder = reqwest::Client::builder()
             .https_only(args.upstream_url.scheme() == "https")
