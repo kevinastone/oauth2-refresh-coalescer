@@ -3,7 +3,7 @@ use anyhow::Context;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderName, HeaderValue, Request, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode, Uri, header};
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Form, Router};
@@ -35,7 +35,7 @@ pub struct AppState {
     token_uri: Uri,
     upstream_host: Option<HeaderValue>,
     max_body_bytes: usize,
-    cache: Cache<[u8; 32], axum::http::Response<Bytes>>,
+    cache: Cache<CacheKey, axum::http::Response<Bytes>>,
     tracker: TaskTracker,
 }
 
@@ -109,17 +109,8 @@ async fn post_token(
     }
 
     let span = Span::current();
-    let origin = parts
-        .headers
-        .get(header::ORIGIN)
-        .map_or(&[][..], HeaderValue::as_bytes);
-    let auth = parts
-        .headers
-        .get(header::AUTHORIZATION)
-        .map_or(&[][..], HeaderValue::as_bytes);
-    let key = compute_cache_key(origin, auth, body.as_bytes());
-    let key_id = format!("{:02x}{:02x}{:02x}{:02x}", key[0], key[1], key[2], key[3]);
-    span.record("key", &key_id);
+    let key = CacheKey::new(&parts.headers, &body);
+    span.record("key", field::display(key));
 
     // Detach into TaskTracker so a mid-flight client disconnect cannot cancel an in-flight
     // single-use Kanidm refresh token rotation or trigger a duplicate upstream replay.
@@ -226,13 +217,35 @@ fn bad_gateway() -> axum::http::Response<Bytes> {
     resp
 }
 
-fn compute_cache_key(origin: &[u8], authorization: &[u8], body: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    for part in [origin, authorization, body] {
-        hasher.update((part.len() as u64).to_le_bytes());
-        hasher.update(part);
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct CacheKey([u8; 32]);
+
+impl CacheKey {
+    fn new(headers: &HeaderMap, body: &str) -> Self {
+        let header = |name| {
+            headers
+                .get(name)
+                .map(HeaderValue::as_bytes)
+                .unwrap_or_default()
+        };
+        let mut hasher = Sha256::new();
+        for part in [
+            header(header::ORIGIN),
+            header(header::AUTHORIZATION),
+            body.as_bytes(),
+        ] {
+            hasher.update((part.len() as u64).to_le_bytes());
+            hasher.update(part);
+        }
+        Self(hasher.finalize().into())
     }
-    hasher.finalize().into()
+}
+
+impl std::fmt::Display for CacheKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let [a, b, c, d, ..] = self.0;
+        write!(f, "{:08x}", u32::from_be_bytes([a, b, c, d]))
+    }
 }
 
 fn is_refresh_grant(params: &BTreeMap<String, String>) -> bool {
