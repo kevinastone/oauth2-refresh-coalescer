@@ -30,11 +30,6 @@ const HOP_BY_HOP: &[&str] = &[
     "content-length",
 ];
 
-enum UpstreamFailure {
-    Status(axum::http::Response<Bytes>),
-    Transport,
-}
-
 pub struct AppState {
     upstream_client: reqwest::Client,
     token_uri: Uri,
@@ -89,16 +84,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 #[tracing::instrument(
     name = "oauth2.token",
     skip_all,
-    fields(method = "OPTIONS", cache = "BYPASS", status = field::Empty)
+    fields(method = "OPTIONS", cache = field::Empty, status = field::Empty)
 )]
 async fn options_token(State(state): State<Arc<AppState>>, parts: Parts) -> Response {
-    let req = build_upstream_request(&state, parts, String::new());
-    let resp = match forward_upstream(&state.upstream_client, req).await {
-        Ok(resp) => with_cache_header(resp, "BYPASS"),
-        Err(()) => bad_gateway("BYPASS"),
-    };
-    Span::current().record("status", resp.status().as_u16());
-    resp
+    forward_bypass(&state, parts, String::new()).await
 }
 
 #[tracing::instrument(
@@ -111,20 +100,15 @@ async fn post_token(
     parts: Parts,
     Form(params): Form<BTreeMap<String, String>>,
 ) -> Response {
-    let span = Span::current();
+    let body = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(&params)
+        .finish();
 
     if !is_refresh_grant(&params) {
-        let body = encode_form(&params);
-        let req = build_upstream_request(&state, parts, body);
-        let resp = match forward_upstream(&state.upstream_client, req).await {
-            Ok(resp) => with_cache_header(resp, "BYPASS"),
-            Err(()) => bad_gateway("BYPASS"),
-        };
-        span.record("cache", "BYPASS");
-        span.record("status", resp.status().as_u16());
-        return resp;
+        return forward_bypass(&state, parts, body).await;
     }
 
+    let span = Span::current();
     let origin = parts
         .headers
         .get(header::ORIGIN)
@@ -133,7 +117,7 @@ async fn post_token(
         .headers
         .get(header::AUTHORIZATION)
         .map_or(&[][..], HeaderValue::as_bytes);
-    let key = compute_cache_key(origin, auth, &params);
+    let key = compute_cache_key(origin, auth, body.as_bytes());
     let key_id = format!("{:02x}{:02x}{:02x}{:02x}", key[0], key[1], key[2], key[3]);
     span.record("key", &key_id);
 
@@ -146,12 +130,12 @@ async fn post_token(
                 .cache
                 .entry(key)
                 .or_try_insert_with(async {
-                    let body = encode_form(&params);
                     let req = build_upstream_request(&task_state, parts, body);
-                    match forward_upstream(&task_state.upstream_client, req).await {
-                        Ok(resp) if resp.status() == StatusCode::OK => Ok(resp),
-                        Ok(non_ok) => Err(UpstreamFailure::Status(non_ok)),
-                        Err(()) => Err(UpstreamFailure::Transport),
+                    let resp = forward_upstream(&task_state.upstream_client, req).await;
+                    if resp.status() == StatusCode::OK {
+                        Ok(resp)
+                    } else {
+                        Err(resp)
                     }
                 })
                 .await
@@ -159,31 +143,36 @@ async fn post_token(
         .instrument(span.clone()),
     );
 
-    let (cache_status, resp) = match join.await {
+    let (cache_status, cached) = match join.await {
         Ok(Ok(entry)) => {
-            let status = if entry.is_fresh() { "MISS" } else { "HIT" };
-            (status, with_cache_header(entry.into_value(), status))
+            let s = if entry.is_fresh() { "MISS" } else { "HIT" };
+            (s, entry.into_value())
         }
-        Ok(Err(err)) => match err.as_ref() {
-            UpstreamFailure::Status(resp) => ("MISS", with_cache_header(resp.clone(), "MISS")),
-            UpstreamFailure::Transport => ("MISS", bad_gateway("MISS")),
-        },
-        Err(_) => ("MISS", bad_gateway("MISS")),
+        Ok(Err(err)) => ("MISS", err.as_ref().clone()),
+        Err(_) => ("MISS", bad_gateway()),
     };
 
-    span.record("cache", cache_status);
-    span.record("status", resp.status().as_u16());
-    resp
+    finish_response(cached, cache_status)
+}
+
+async fn forward_bypass(state: &AppState, parts: Parts, body: String) -> Response {
+    let req = build_upstream_request(state, parts, body);
+    let resp = forward_upstream(&state.upstream_client, req).await;
+    finish_response(resp, "BYPASS")
 }
 
 #[tracing::instrument(name = "upstream.token", skip_all, fields(status = field::Empty))]
 async fn forward_upstream(
     client: &reqwest::Client,
     req: reqwest::Request,
-) -> Result<axum::http::Response<Bytes>, ()> {
-    let mut resp = client.execute(req).await.map_err(|err| {
-        tracing::error!(error = %err.without_url(), "Upstream request failed");
-    })?;
+) -> axum::http::Response<Bytes> {
+    let mut resp = match client.execute(req).await {
+        Ok(resp) => resp,
+        Err(err) => {
+            tracing::error!(error = %err.without_url(), "Upstream request failed");
+            return bad_gateway();
+        }
+    };
 
     let status = resp.status();
     Span::current().record("status", status.as_u16());
@@ -193,14 +182,16 @@ async fn forward_upstream(
     resp.headers_mut().remove(X_TOKEN_CACHE);
     let headers = std::mem::take(resp.headers_mut());
 
-    let body = resp.bytes().await.map_err(|err| {
+    let Ok(body) = resp.bytes().await.map_err(|err| {
         tracing::error!(error = %err.without_url(), "Upstream body read failed");
-    })?;
+    }) else {
+        return bad_gateway();
+    };
 
     let mut out = axum::http::Response::new(body);
     *out.status_mut() = status;
     *out.headers_mut() = headers;
-    Ok(out)
+    out
 }
 
 fn build_upstream_request(state: &AppState, mut parts: Parts, body: String) -> reqwest::Request {
@@ -220,45 +211,26 @@ fn build_upstream_request(state: &AppState, mut parts: Parts, body: String) -> r
         .expect("validated upstream token URI")
 }
 
-fn encode_form(params: &BTreeMap<String, String>) -> String {
-    url::form_urlencoded::Serializer::new(String::new())
-        .extend_pairs(params)
-        .finish()
-}
-
-fn with_cache_header(
-    mut resp: axum::http::Response<Bytes>,
-    cache_status: &'static str,
-) -> Response {
+fn finish_response(mut resp: axum::http::Response<Bytes>, cache_status: &'static str) -> Response {
+    let span = Span::current();
+    span.record("cache", cache_status);
+    span.record("status", resp.status().as_u16());
     resp.headers_mut()
         .insert(X_TOKEN_CACHE, HeaderValue::from_static(cache_status));
     resp.map(Body::from)
 }
 
-fn bad_gateway(cache_status: &'static str) -> Response {
-    let mut resp = Response::new(Body::from("Bad Gateway\n"));
+fn bad_gateway() -> axum::http::Response<Bytes> {
+    let mut resp = axum::http::Response::new(Bytes::from_static(b"Bad Gateway\n"));
     *resp.status_mut() = StatusCode::BAD_GATEWAY;
-    resp.headers_mut()
-        .insert(X_TOKEN_CACHE, HeaderValue::from_static(cache_status));
     resp
 }
 
-fn compute_cache_key(
-    origin: &[u8],
-    authorization: &[u8],
-    params: &BTreeMap<String, String>,
-) -> [u8; 32] {
+fn compute_cache_key(origin: &[u8], authorization: &[u8], body: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    for part in [origin, authorization] {
+    for part in [origin, authorization, body] {
         hasher.update((part.len() as u64).to_le_bytes());
         hasher.update(part);
-    }
-    hasher.update((params.len() as u64).to_le_bytes());
-    for (k, v) in params {
-        hasher.update((k.len() as u64).to_le_bytes());
-        hasher.update(k.as_bytes());
-        hasher.update((v.len() as u64).to_le_bytes());
-        hasher.update(v.as_bytes());
     }
     hasher.finalize().into()
 }

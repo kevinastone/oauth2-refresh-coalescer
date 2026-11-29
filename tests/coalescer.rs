@@ -1,9 +1,8 @@
-use axum::Router;
-use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
+use axum::{Form, Router};
 use oauth2_refresh_coalescer::{Args, run_with_listener};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -39,7 +38,7 @@ impl MockUpstream {
 async fn mock_post_token(
     State(state): State<Arc<MockUpstream>>,
     headers: HeaderMap,
-    body: Bytes,
+    Form(params): Form<HashMap<String, String>>,
 ) -> Response {
     state.call_count.fetch_add(1, Ordering::SeqCst);
     *state.last_headers.lock().unwrap() = Some(headers.clone());
@@ -47,10 +46,6 @@ async fn mock_post_token(
     if !state.delay.is_zero() {
         tokio::time::sleep(state.delay).await;
     }
-
-    let params: HashMap<String, String> = url::form_urlencoded::parse(&body)
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect();
 
     if params.get("grant_type").map(String::as_str) != Some("refresh_token") {
         let seq = state.mint_seq.fetch_add(1, Ordering::SeqCst) + 1;
