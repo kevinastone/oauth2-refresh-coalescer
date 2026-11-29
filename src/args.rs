@@ -1,7 +1,6 @@
 use axum::http::{HeaderValue, Uri};
 use clap::Parser;
 use std::net::SocketAddr;
-use std::time::Duration;
 use url::Url;
 
 #[derive(Parser, Debug, Clone)]
@@ -23,9 +22,9 @@ pub struct Args {
     #[arg(long = "ca-cert-path", env = "CA_CERT_PATH", value_parser = parse_ca_bundle)]
     pub ca_certs: Option<std::vec::Vec<reqwest::Certificate>>,
 
-    /// TTL in seconds for cached 200 OK refresh_token responses
-    #[arg(long, env = "CACHE_TTL_SECS", default_value_t = 10)]
-    pub cache_ttl_secs: u64,
+    /// TTL for cached 200 OK refresh_token responses (e.g. 10s, 500ms)
+    #[arg(long, env = "CACHE_TTL", default_value = "10s")]
+    pub cache_ttl: humantime::Duration,
 
     /// Maximum concurrent/cached entries in moka::future::Cache
     #[arg(long, env = "CACHE_MAX_ENTRIES", default_value_t = 1024)]
@@ -35,20 +34,12 @@ pub struct Args {
     #[arg(long, env = "MAX_BODY_BYTES", default_value_t = 65536)]
     pub max_body_bytes: usize,
 
-    /// Per-request upstream timeout in seconds
-    #[arg(long, env = "UPSTREAM_TIMEOUT_SECS", default_value_t = 10)]
-    pub upstream_timeout_secs: u64,
+    /// Per-request upstream timeout (e.g. 10s, 2s)
+    #[arg(long, env = "UPSTREAM_TIMEOUT", default_value = "10s")]
+    pub upstream_timeout: humantime::Duration,
 }
 
 impl Args {
-    pub fn cache_ttl(&self) -> Duration {
-        Duration::from_secs(self.cache_ttl_secs)
-    }
-
-    pub fn upstream_timeout(&self) -> Duration {
-        Duration::from_secs(self.upstream_timeout_secs)
-    }
-
     pub fn token_uri(&self) -> anyhow::Result<Uri> {
         let mut url = self.upstream_url.clone();
         url.path_segments_mut()

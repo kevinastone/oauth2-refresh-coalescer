@@ -130,7 +130,7 @@ struct Harness {
 }
 
 impl Harness {
-    async fn start(delay: Duration, ttl_secs: u64, max_body_bytes: usize) -> Self {
+    async fn start(delay: Duration, ttl: Duration, max_body_bytes: usize) -> Self {
         let upstream = Arc::new(MockUpstream::new(delay));
         let app = Router::new()
             .route(
@@ -152,10 +152,10 @@ impl Harness {
             upstream_url: format!("http://{up_addr}").parse().unwrap(),
             upstream_host: Some(HeaderValue::from_static("idm.k8s.kevinastone.com")),
             ca_certs: None,
-            cache_ttl_secs: ttl_secs,
+            cache_ttl: ttl.into(),
             cache_max_entries: 1024,
             max_body_bytes,
-            upstream_timeout_secs: 5,
+            upstream_timeout: Duration::from_secs(5).into(),
         };
 
         let (tx, rx) = oneshot::channel();
@@ -200,7 +200,7 @@ fn form_client() -> reqwest::Client {
 
 #[tokio::test]
 async fn test_10_way_concurrent_stampede() {
-    let h = Harness::start(Duration::from_millis(25), 10, 65536).await;
+    let h = Harness::start(Duration::from_millis(25), Duration::from_secs(10), 65536).await;
     let client = form_client();
     let url = h.token_url();
 
@@ -251,7 +251,7 @@ async fn test_10_way_concurrent_stampede() {
 
 #[tokio::test]
 async fn test_trailing_hit_and_ttl_expiration() {
-    let h = Harness::start(Duration::ZERO, 1, 65536).await;
+    let h = Harness::start(Duration::ZERO, Duration::from_millis(100), 65536).await;
     let client = form_client();
     let url = h.token_url();
 
@@ -265,7 +265,7 @@ async fn test_trailing_hit_and_ttl_expiration() {
     assert_eq!(r1.headers().get("x-token-cache").unwrap(), "MISS");
     let body1 = r1.text().await.unwrap();
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_millis(25)).await;
     let r2 = client
         .post(&url)
         .body("grant_type=refresh_token&refresh_token=rt_1")
@@ -277,7 +277,7 @@ async fn test_trailing_hit_and_ttl_expiration() {
     assert_eq!(r2.text().await.unwrap(), body1);
     assert_eq!(h.upstream.call_count.load(Ordering::SeqCst), 1);
 
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
     let r3 = client
         .post(&url)
         .body("grant_type=refresh_token&refresh_token=rt_1")
@@ -294,7 +294,7 @@ async fn test_trailing_hit_and_ttl_expiration() {
 
 #[tokio::test]
 async fn test_grant_bypass() {
-    let h = Harness::start(Duration::from_millis(15), 10, 65536).await;
+    let h = Harness::start(Duration::from_millis(15), Duration::from_secs(10), 65536).await;
     let client = form_client();
     let url = h.token_url();
 
@@ -323,7 +323,7 @@ async fn test_grant_bypass() {
 
 #[tokio::test]
 async fn test_credential_and_origin_isolation() {
-    let h = Harness::start(Duration::from_millis(15), 10, 65536).await;
+    let h = Harness::start(Duration::from_millis(15), Duration::from_secs(10), 65536).await;
     let client = form_client();
     let url = h.token_url();
 
@@ -359,7 +359,7 @@ async fn test_credential_and_origin_isolation() {
 
 #[tokio::test]
 async fn test_error_non_caching() {
-    let h = Harness::start(Duration::ZERO, 10, 65536).await;
+    let h = Harness::start(Duration::ZERO, Duration::from_secs(10), 65536).await;
     let client = form_client();
     let url = h.token_url();
 
@@ -380,7 +380,7 @@ async fn test_error_non_caching() {
 
 #[tokio::test]
 async fn test_client_abort_resilience() {
-    let h = Harness::start(Duration::from_millis(50), 10, 65536).await;
+    let h = Harness::start(Duration::from_millis(50), Duration::from_secs(10), 65536).await;
     let url = h.token_url();
 
     let mut default_headers = HeaderMap::new();
@@ -441,7 +441,7 @@ async fn test_client_abort_resilience() {
 
 #[tokio::test]
 async fn test_routes_limits_and_headers() {
-    let h = Harness::start(Duration::ZERO, 10, 128).await;
+    let h = Harness::start(Duration::ZERO, Duration::from_secs(10), 128).await;
     let client = reqwest::Client::new();
     let base = format!("http://{}", h.addr);
 

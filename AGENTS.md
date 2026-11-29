@@ -39,7 +39,7 @@ Do **not** commit any code changes using `git commit` without explicitly asking 
 
 ### 2. Singleflight Coalescing & Client-Abort Safety
 - Only `POST /oauth2/token` requests with `grant_type=refresh_token` and a single non-empty `refresh_token` parameter enter `moka::future::Cache`. All other grants and `OPTIONS /oauth2/token` preflights bypass the cache (`X-Token-Cache: BYPASS`).
-- Singleflight lookups + upstream calls **must** run inside a detached `TaskTracker` task (`state.tracker.spawn`) so that if Caller #1 disconnects mid-flight, Kanidm's single-use rotated refresh token response still completes, lands in the short-lived `moka` cache (`CACHE_TTL_SECS`), and wakes concurrent waiters without firing a duplicate upstream rotation.
+- Singleflight lookups + upstream calls **must** run inside a detached `TaskTracker` task (`state.tracker.spawn`) so that if Caller #1 disconnects mid-flight, Kanidm's single-use rotated refresh token response still completes, lands in the short-lived `moka` cache (`CACHE_TTL`), and wakes concurrent waiters without firing a duplicate upstream rotation.
 - **Only `200 OK` responses are cached.** Upstream `4xx`/`5xx` responses and transport failures are never cached (`X-Token-Cache: MISS`), preserving immediate IdP session revocation semantics.
 
 ---
@@ -48,7 +48,7 @@ Do **not** commit any code changes using `git commit` without explicitly asking 
 
 - `src/main.rs`: Binary entry point, `tracing` initialization, and `SIGINT`/`SIGTERM` signal handling.
 - `src/lib.rs`: Server bootstrap (`run` / `run_with_listener`) and `TaskTracker`-backed graceful drain.
-- `src/args.rs`: CLI flags and environment variable configuration (`clap` derive).
+- `src/args.rs`: CLI flags and environment variable configuration (`clap` derive; uses `humantime::Duration` without `_secs` / `_duration` suffixes).
 - `src/proxy.rs`: Axum router (`/oauth2/token`, `/healthz`), SHA-256 cache key framing, singleflight `moka` pipeline, `reqwest` rustls client setup, and hop-by-hop header hygiene.
 - `tests/coalescer.rs`: Integration test suite covering 10-way stampedes, TTL expiry, grant bypass, credential/origin isolation, error non-caching, client-abort resilience, body limits, and header hygiene.
 - `flake.nix`: Nix package (`buildRustPackage`), OCI image (`dockerTools.buildLayeredImage`), formatting (`treefmt-nix`), and `devShell`.

@@ -47,7 +47,7 @@ impl AppState {
             .https_only(args.upstream_url.scheme() == "https")
             .redirect(reqwest::redirect::Policy::none())
             .pool_idle_timeout(Duration::from_secs(30))
-            .timeout(args.upstream_timeout());
+            .timeout(*args.upstream_timeout);
 
         if let Some(ref certs) = args.ca_certs {
             builder = builder.tls_certs_only(certs.clone());
@@ -55,7 +55,7 @@ impl AppState {
 
         let cache = Cache::builder()
             .max_capacity(args.cache_max_entries)
-            .time_to_live(args.cache_ttl())
+            .time_to_live(*args.cache_ttl)
             .build();
 
         Ok(Self {

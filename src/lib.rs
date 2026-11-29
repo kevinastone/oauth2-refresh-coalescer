@@ -28,12 +28,12 @@ pub async fn run_with_listener(
     tracing::info!(
         listen_addr = %listener.local_addr()?,
         upstream_url = %args.upstream_url,
-        cache_ttl_secs = args.cache_ttl_secs,
+        cache_ttl = %args.cache_ttl,
         "Starting oauth2-refresh-coalescer"
     );
 
     let tracker = TaskTracker::new();
-    let drain_timeout = args.upstream_timeout() + Duration::from_secs(2);
+    let drain_timeout = *args.upstream_timeout + Duration::from_secs(2);
     let state = Arc::new(proxy::AppState::new(&args, tracker.clone())?);
     let app = proxy::build_router(state);
 

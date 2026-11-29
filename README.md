@@ -22,7 +22,7 @@ flowchart TD
     Inspect -->|Yes| Hash["Length-Prefixed SHA-256(Origin, Authorization, Body)"]
     Hash --> Detach["Detached Tokio Task -> moka::future::Cache::or_try_insert_with"]
     Detach --> CacheHit{"Cached or Coalesced?"}
-    CacheHit -->|"Leader (200 OK)"| Miss["Cache for CACHE_TTL_SECS & Wake Waiters (X-Token-Cache: MISS)"]
+    CacheHit -->|"Leader (200 OK)"| Miss["Cache for CACHE_TTL & Wake Waiters (X-Token-Cache: MISS)"]
     CacheHit -->|"Waiter / Within TTL"| Hit["Immediate Return (X-Token-Cache: HIT)"]
     CacheHit -->|"Upstream 4xx/5xx"| ErrStatus["Do Not Cache -> Return Status (X-Token-Cache: MISS)"]
     CacheHit -->|"Transport / Timeout"| BadGw["Do Not Cache -> 502 Bad Gateway (X-Token-Cache: MISS)"]
@@ -51,10 +51,10 @@ All options can be configured via CLI flags or environment variables:
 | `UPSTREAM_URL` | `--upstream-url` | *(required)* | Base upstream URL, e.g. `https://kanidm.kanidm.svc.cluster.local:8443` |
 | `UPSTREAM_HOST` | `--upstream-host` | *(optional)* | Override upstream `Host` header, e.g. `idm.k8s.kevinastone.com` |
 | `CA_CERT_PATH` | `--ca-cert-path` | *(optional)* | Path to PEM CA bundle verifying upstream TLS, e.g. `/etc/kanidm-ca/ca.crt` |
-| `CACHE_TTL_SECS` | `--cache-ttl-secs` | `10` | TTL in seconds for cached `200 OK` `refresh_token` responses |
+| `CACHE_TTL` | `--cache-ttl` | `10s` | TTL for cached `200 OK` `refresh_token` responses (e.g. `10s`, `500ms`) |
 | `CACHE_MAX_ENTRIES` | `--cache-max-entries` | `1024` | Maximum concurrent/cached entries in `moka::future::Cache` |
 | `MAX_BODY_BYTES` | `--max-body-bytes` | `65536` | Max request body size (`64 KiB`); returns `413 Payload Too Large` above this |
-| `UPSTREAM_TIMEOUT_SECS` | `--upstream-timeout-secs` | `10` | Per-request upstream timeout in seconds |
+| `UPSTREAM_TIMEOUT` | `--upstream-timeout` | `10s` | Per-request upstream timeout (e.g. `10s`, `2s`) |
 
 ---
 
