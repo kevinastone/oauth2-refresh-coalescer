@@ -2,8 +2,7 @@ use crate::args::Args;
 use anyhow::Context;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::request::Parts;
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Form, Router};
@@ -14,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::task::TaskTracker;
 use tracing::{Instrument, Span, field};
+use url::Url;
 
 const X_TOKEN_CACHE: HeaderName = HeaderName::from_static("x-token-cache");
 
@@ -32,7 +32,7 @@ const HOP_BY_HOP: &[&str] = &[
 
 pub struct AppState {
     upstream_client: reqwest::Client,
-    token_uri: Uri,
+    token_url: Url,
     upstream_host: Option<HeaderValue>,
     max_body_bytes: usize,
     cache: Cache<CacheKey, axum::http::Response<Bytes>>,
@@ -41,7 +41,12 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(args: &Args, tracker: TaskTracker) -> anyhow::Result<Self> {
-        let token_uri = args.token_uri()?;
+        let mut token_url = args.upstream_url.clone();
+        token_url
+            .path_segments_mut()
+            .map_err(|()| anyhow::anyhow!("upstream URL cannot be a base"))?
+            .pop_if_empty()
+            .extend(["oauth2", "token"]);
 
         let mut builder = reqwest::Client::builder()
             .https_only(args.upstream_url.scheme() == "https")
@@ -60,7 +65,7 @@ impl AppState {
 
         Ok(Self {
             upstream_client: builder.build().context("failed to build upstream client")?,
-            token_uri,
+            token_url,
             upstream_host: args.upstream_host.clone(),
             max_body_bytes: args.max_body_bytes,
             cache,
@@ -68,18 +73,18 @@ impl AppState {
         })
     }
 
-    async fn forward_bypass(&self, parts: Parts, body: String) -> Response {
-        let req = self.build_upstream_request(parts, body);
+    async fn forward_bypass(&self, method: Method, headers: HeaderMap, body: String) -> Response {
+        let req = self.build_upstream_request(method, headers, body);
         let resp = forward_upstream(&self.upstream_client, req).await;
         finish_response(resp, "BYPASS")
     }
 
     async fn fetch_refresh_token(
         &self,
-        parts: Parts,
+        headers: HeaderMap,
         body: String,
     ) -> Result<axum::http::Response<Bytes>, axum::http::Response<Bytes>> {
-        let req = self.build_upstream_request(parts, body);
+        let req = self.build_upstream_request(Method::POST, headers, body);
         let resp = forward_upstream(&self.upstream_client, req).await;
         if resp.status() == StatusCode::OK {
             Ok(resp)
@@ -88,21 +93,28 @@ impl AppState {
         }
     }
 
-    fn build_upstream_request(&self, mut parts: Parts, body: String) -> reqwest::Request {
-        parts.uri = self.token_uri.clone();
+    fn build_upstream_request(
+        &self,
+        method: Method,
+        mut headers: HeaderMap,
+        body: String,
+    ) -> reqwest::Request {
         for &h in HOP_BY_HOP {
-            parts.headers.remove(h);
+            headers.remove(h);
         }
-        parts.headers.remove(header::HOST);
-        parts.headers.remove(header::ACCEPT_ENCODING);
+        headers.remove(header::HOST);
+        headers.remove(header::ACCEPT_ENCODING);
 
         if let Some(ref host) = self.upstream_host {
-            parts.headers.insert(header::HOST, host.clone());
+            headers.insert(header::HOST, host.clone());
         }
 
-        Request::from_parts(parts, body)
-            .try_into()
-            .expect("validated upstream token URI")
+        let mut req = reqwest::Request::new(method, self.token_url.clone());
+        *req.headers_mut() = headers;
+        if !body.is_empty() {
+            *req.body_mut() = Some(body.into());
+        }
+        req
     }
 }
 
@@ -123,8 +135,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     skip_all,
     fields(method = "OPTIONS", cache = field::Empty, status = field::Empty)
 )]
-async fn options_token(State(state): State<Arc<AppState>>, parts: Parts) -> Response {
-    state.forward_bypass(parts, String::new()).await
+async fn options_token(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    state
+        .forward_bypass(Method::OPTIONS, headers, String::new())
+        .await
 }
 
 #[tracing::instrument(
@@ -134,7 +148,7 @@ async fn options_token(State(state): State<Arc<AppState>>, parts: Parts) -> Resp
 )]
 async fn post_token(
     State(state): State<Arc<AppState>>,
-    parts: Parts,
+    headers: HeaderMap,
     Form(params): Form<BTreeMap<String, String>>,
 ) -> Response {
     let body = url::form_urlencoded::Serializer::new(String::new())
@@ -142,10 +156,10 @@ async fn post_token(
         .finish();
 
     if !is_refresh_grant(&params) {
-        return state.forward_bypass(parts, body).await;
+        return state.forward_bypass(Method::POST, headers, body).await;
     }
 
-    let key = CacheKey::new(&parts.headers, &body);
+    let key = CacheKey::new(&headers, &body);
     Span::current().record("key", field::display(key));
 
     // Detach into TaskTracker so a mid-flight client disconnect cannot cancel an in-flight
@@ -155,7 +169,7 @@ async fn post_token(
             match state
                 .cache
                 .entry(key)
-                .or_try_insert_with(state.fetch_refresh_token(parts, body))
+                .or_try_insert_with(state.fetch_refresh_token(headers, body))
                 .await
             {
                 Ok(entry) => {

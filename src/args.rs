@@ -1,4 +1,4 @@
-use axum::http::{HeaderValue, Uri};
+use axum::http::HeaderValue;
 use clap::Parser;
 use std::net::SocketAddr;
 use url::Url;
@@ -37,17 +37,6 @@ pub struct Args {
     /// Per-request upstream timeout (e.g. 10s, 2s)
     #[arg(long, env = "UPSTREAM_TIMEOUT", default_value = "10s")]
     pub upstream_timeout: humantime::Duration,
-}
-
-impl Args {
-    pub fn token_uri(&self) -> anyhow::Result<Uri> {
-        let mut url = self.upstream_url.clone();
-        url.path_segments_mut()
-            .map_err(|()| anyhow::anyhow!("upstream URL cannot be a base"))?
-            .pop_if_empty()
-            .extend(["oauth2", "token"]);
-        Ok(url.as_str().parse()?)
-    }
 }
 
 fn parse_upstream_url(raw: &str) -> Result<Url, String> {
