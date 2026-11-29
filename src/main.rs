@@ -1,18 +1,25 @@
 use clap::Parser;
 use oauth2_refresh_coalescer::{Args, run};
-use tracing_subscriber::fmt::format::FmtSpan;
+use std::process::ExitCode;
+use tracing::level_filters::LevelFilter;
+use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> ExitCode {
     tracing_subscriber::fmt()
-        .with_span_events(FmtSpan::CLOSE)
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+            EnvFilter::builder()
+                .with_default_directive(LevelFilter::INFO.into())
+                .from_env_lossy(),
         )
         .init();
 
-    run(Args::parse(), shutdown_signal()).await
+    if let Err(err) = run(Args::parse(), shutdown_signal()).await {
+        tracing::error!(error = %format!("{err:#}"), "fatal error");
+        return ExitCode::FAILURE;
+    }
+
+    ExitCode::SUCCESS
 }
 
 async fn shutdown_signal() {
@@ -34,7 +41,7 @@ async fn shutdown_signal() {
     let terminate = std::future::pending::<()>();
 
     tokio::select! {
-        _ = ctrl_c => tracing::info!("Received SIGINT, shutting down..."),
-        _ = terminate => tracing::info!("Received SIGTERM, shutting down..."),
+        _ = ctrl_c => tracing::info!("received SIGINT, shutting down"),
+        _ = terminate => tracing::info!("received SIGTERM, shutting down"),
     }
 }
