@@ -1,16 +1,17 @@
 use crate::args::Args;
 use anyhow::Context;
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
-use axum::response::Response;
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Form, Router};
 use moka::future::Cache;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio_util::task::TaskTracker;
 use tracing::{Instrument, Span, field};
 use url::Url;
@@ -76,7 +77,7 @@ impl AppState {
     async fn forward_bypass(&self, method: Method, headers: HeaderMap, body: String) -> Response {
         let req = self.build_upstream_request(method, headers, body);
         let resp = forward_upstream(&self.upstream_client, req).await;
-        finish_response(resp, "BYPASS")
+        ([(X_TOKEN_CACHE, "BYPASS")], resp.map(Body::from)).into_response()
     }
 
     async fn fetch_refresh_token(
@@ -116,29 +117,41 @@ impl AppState {
 
 pub fn build_router(args: &Args, tracker: TaskTracker) -> anyhow::Result<Router> {
     let state = Arc::new(AppState::new(args, tracker)?);
-    Ok(Router::new()
-        .route("/healthz", get(async || "ok\n"))
+    let token_router = Router::new()
         .route("/oauth2/token", post(post_token).options(options_token))
         .layer(DefaultBodyLimit::max(args.max_body_bytes))
-        .with_state(state))
+        .layer(middleware::from_fn(trace_request))
+        .with_state(state);
+
+    Ok(Router::new()
+        .route("/healthz", get(async || "ok\n"))
+        .merge(token_router))
 }
 
 #[tracing::instrument(
-    name = "oauth2.token",
+    name = "http.request",
     skip_all,
-    fields(method = "OPTIONS", cache = field::Empty, status = field::Empty)
+    fields(method = %req.method(), path = %req.uri().path(), key = field::Empty)
 )]
+async fn trace_request(req: Request, next: Next) -> Response {
+    let start = Instant::now();
+    let resp = next.run(req).await;
+    let status = resp.status().as_u16();
+    let latency_ms = start.elapsed().as_millis();
+    let cache = resp
+        .headers()
+        .get(&X_TOKEN_CACHE)
+        .and_then(|v| v.to_str().ok());
+    tracing::info!(status, cache, latency_ms, "request completed");
+    resp
+}
+
 async fn options_token(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     state
         .forward_bypass(Method::OPTIONS, headers, String::new())
         .await
 }
 
-#[tracing::instrument(
-    name = "oauth2.token",
-    skip_all,
-    fields(method = "POST", key = field::Empty, cache = field::Empty, status = field::Empty)
-)]
 async fn post_token(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -175,11 +188,17 @@ async fn post_token(
         .in_current_span(),
     );
 
-    let (cache_status, resp) = join.await.unwrap_or_else(|_| ("MISS", bad_gateway()));
-    finish_response(resp, cache_status)
+    let (cache_status, resp) = match join.await {
+        Ok(res) => res,
+        Err(err) => {
+            tracing::error!(error = %err, "detached refresh task failed");
+            ("MISS", bad_gateway())
+        }
+    };
+    ([(X_TOKEN_CACHE, cache_status)], resp.map(Body::from)).into_response()
 }
 
-#[tracing::instrument(name = "upstream.token", skip_all, fields(status = field::Empty))]
+#[tracing::instrument(name = "upstream.token", level = "debug", skip_all)]
 async fn forward_upstream(
     client: &reqwest::Client,
     req: reqwest::Request,
@@ -187,13 +206,18 @@ async fn forward_upstream(
     let mut resp = match client.execute(req).await {
         Ok(resp) => resp,
         Err(err) => {
-            tracing::error!(error = %err.without_url(), "Upstream request failed");
+            let err = err.without_url();
+            tracing::error!(
+                error = ?err,
+                is_timeout = err.is_timeout(),
+                is_connect = err.is_connect(),
+                "upstream request failed"
+            );
             return bad_gateway();
         }
     };
 
     let status = resp.status();
-    Span::current().record("status", status.as_u16());
     for &h in HOP_BY_HOP {
         resp.headers_mut().remove(h);
     }
@@ -201,24 +225,37 @@ async fn forward_upstream(
     let headers = std::mem::take(resp.headers_mut());
 
     let Ok(body) = resp.bytes().await.map_err(|err| {
-        tracing::error!(error = %err.without_url(), "Upstream body read failed");
+        let err = err.without_url();
+        tracing::error!(
+            upstream_status = status.as_u16(),
+            error = ?err,
+            "upstream body read failed"
+        );
     }) else {
         return bad_gateway();
     };
+
+    if status.is_server_error() {
+        tracing::warn!(
+            upstream_status = status.as_u16(),
+            "upstream returned server error"
+        );
+    } else if status.is_client_error() {
+        tracing::warn!(
+            upstream_status = status.as_u16(),
+            "upstream returned client error"
+        );
+    } else {
+        tracing::debug!(
+            upstream_status = status.as_u16(),
+            "upstream response received"
+        );
+    }
 
     let mut out = axum::http::Response::new(body);
     *out.status_mut() = status;
     *out.headers_mut() = headers;
     out
-}
-
-fn finish_response(mut resp: axum::http::Response<Bytes>, cache_status: &'static str) -> Response {
-    let span = Span::current();
-    span.record("cache", cache_status);
-    span.record("status", resp.status().as_u16());
-    resp.headers_mut()
-        .insert(X_TOKEN_CACHE, HeaderValue::from_static(cache_status));
-    resp.map(Body::from)
 }
 
 fn bad_gateway() -> axum::http::Response<Bytes> {
