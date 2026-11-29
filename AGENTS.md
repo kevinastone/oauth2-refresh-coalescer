@@ -49,7 +49,8 @@ Do **not** commit any code changes using `git commit` without explicitly asking 
 - `src/main.rs`: Binary entry point, `tracing` initialization, and `SIGINT`/`SIGTERM` signal handling.
 - `src/lib.rs`: Server bootstrap (`run` / `run_with_listener`) and `TaskTracker`-backed graceful drain.
 - `src/args.rs`: CLI flags and environment variable configuration (`clap` derive; uses `humantime::Duration` without `_secs` / `_duration` suffixes).
-- `src/proxy.rs`: Axum router (`/oauth2/token`, `/healthz`), SHA-256 cache key framing, singleflight `moka` pipeline, `reqwest` rustls client setup, and hop-by-hop header hygiene.
+- `src/cache.rs`: SHA-256 `CacheKey` framing, `CacheStatus` (`HIT`/`MISS`/`BYPASS`), and `TokenCache` singleflight `moka` + `TaskTracker` pipeline.
+- `src/proxy.rs`: Axum router (`/oauth2/token`, `/healthz`), request tracing middleware, `TokenProxy` `reqwest` rustls client setup, and hop-by-hop header hygiene.
 - `tests/coalescer.rs`: Integration test suite covering 10-way stampedes, TTL expiry, grant bypass, credential/origin isolation, error non-caching, client-abort resilience, body limits, and header hygiene.
 - `flake.nix`: Nix package (`buildRustPackage`), OCI image (`dockerTools.buildLayeredImage`), formatting (`treefmt-nix`), and `devShell`.
 - `.github/workflows/ci.yaml`: CI/CD pipeline running `nix flake check` and native `amd64`/`arm64` GHCR image builds.

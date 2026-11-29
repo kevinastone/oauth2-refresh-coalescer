@@ -7,6 +7,7 @@ use tokio_util::task::TaskTracker;
 pub mod args;
 pub use args::Args;
 
+mod cache;
 mod proxy;
 
 pub async fn run(

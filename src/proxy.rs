@@ -1,20 +1,18 @@
 use crate::args::Args;
+use crate::cache::{CacheKey, TokenCache};
 use anyhow::Context;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Request, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Form, Router};
-use moka::future::Cache;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::task::TaskTracker;
-use tracing::{Instrument, Span, field};
+use tracing::{Span, field};
 use url::Url;
 
 const X_TOKEN_CACHE: HeaderName = HeaderName::from_static("x-token-cache");
@@ -32,69 +30,10 @@ const HOP_BY_HOP: &[&str] = &[
     "content-length",
 ];
 
-struct TokenCache {
-    cache: Cache<CacheKey, axum::http::Response<Bytes>>,
-    tracker: TaskTracker,
-}
-
-impl TokenCache {
-    fn new(max_entries: u64, ttl: Duration, tracker: TaskTracker) -> Self {
-        let cache = Cache::builder()
-            .max_capacity(max_entries)
-            .time_to_live(ttl)
-            .build();
-        Self { cache, tracker }
-    }
-
-    async fn get_or_fetch<F>(
-        &self,
-        key: CacheKey,
-        fetch: F,
-    ) -> (&'static str, axum::http::Response<Bytes>)
-    where
-        F: Future<Output = axum::http::Response<Bytes>> + Send + 'static,
-    {
-        let cache = self.cache.clone();
-
-        // Detach into TaskTracker so a mid-flight client disconnect cannot cancel an in-flight
-        // single-use Kanidm refresh token rotation or trigger a duplicate upstream replay.
-        let join = self.tracker.clone().spawn(
-            async move {
-                match cache
-                    .entry(key)
-                    .or_try_insert_with(async move {
-                        let resp = fetch.await;
-                        if resp.status() == StatusCode::OK {
-                            Ok(resp)
-                        } else {
-                            Err(resp)
-                        }
-                    })
-                    .await
-                {
-                    Ok(entry) => {
-                        let status = if entry.is_fresh() { "MISS" } else { "HIT" };
-                        (status, entry.into_value())
-                    }
-                    Err(err) => ("MISS", err.as_ref().clone()),
-                }
-            }
-            .in_current_span(),
-        );
-
-        match join.await {
-            Ok(res) => res,
-            Err(err) => {
-                tracing::error!(error = %err, "detached refresh task failed");
-                ("MISS", bad_gateway())
-            }
-        }
-    }
-}
-
+#[derive(Clone)]
 struct TokenProxy {
     client: reqwest::Client,
-    token_url: Url,
+    token_url: Arc<Url>,
     cache: TokenCache,
 }
 
@@ -123,7 +62,7 @@ impl TokenProxy {
 
         Ok(Self {
             client: builder.build().context("failed to build upstream client")?,
-            token_url,
+            token_url: Arc::new(token_url),
             cache: TokenCache::new(args.cache_max_entries, *args.cache_ttl, tracker),
         })
     }
@@ -133,17 +72,18 @@ impl TokenProxy {
         ([(X_TOKEN_CACHE, "BYPASS")], resp.map(Body::from)).into_response()
     }
 
-    async fn coalesce_refresh(self: Arc<Self>, headers: HeaderMap, body: String) -> Response {
+    async fn coalesce_refresh(&self, headers: HeaderMap, body: String) -> Response {
         let key = CacheKey::new(&headers, &body);
         Span::current().record("key", field::display(key));
 
-        let proxy = Arc::clone(&self);
+        let proxy = self.clone();
         let (cache_status, resp) = self
             .cache
             .get_or_fetch(key, async move {
                 proxy.forward_upstream(Method::POST, headers, body).await
             })
-            .await;
+            .await
+            .unwrap_or_else(|| ("MISS", bad_gateway()));
 
         ([(X_TOKEN_CACHE, cache_status)], resp.map(Body::from)).into_response()
     }
@@ -223,7 +163,7 @@ impl TokenProxy {
         headers.remove(header::HOST);
         headers.remove(header::ACCEPT_ENCODING);
 
-        let mut req = reqwest::Request::new(method, self.token_url.clone());
+        let mut req = reqwest::Request::new(method, self.token_url.as_ref().clone());
         *req.headers_mut() = headers;
         if !body.is_empty() {
             *req.body_mut() = Some(body.into());
@@ -233,7 +173,7 @@ impl TokenProxy {
 }
 
 pub fn build_router(args: &Args, tracker: TaskTracker) -> anyhow::Result<Router> {
-    let proxy = Arc::new(TokenProxy::new(args, tracker)?);
+    let proxy = TokenProxy::new(args, tracker)?;
     let token_router = Router::new()
         .route("/oauth2/token", post(post_token).options(options_token))
         .layer(DefaultBodyLimit::max(args.max_body_bytes))
@@ -263,14 +203,14 @@ async fn trace_request(req: Request, next: Next) -> Response {
     resp
 }
 
-async fn options_token(State(proxy): State<Arc<TokenProxy>>, headers: HeaderMap) -> Response {
+async fn options_token(State(proxy): State<TokenProxy>, headers: HeaderMap) -> Response {
     proxy
         .forward_bypass(Method::OPTIONS, headers, String::new())
         .await
 }
 
 async fn post_token(
-    State(proxy): State<Arc<TokenProxy>>,
+    State(proxy): State<TokenProxy>,
     headers: HeaderMap,
     Form(params): Form<BTreeMap<String, String>>,
 ) -> Response {
@@ -289,37 +229,6 @@ fn bad_gateway() -> axum::http::Response<Bytes> {
     let mut resp = axum::http::Response::new(Bytes::from_static(b"Bad Gateway\n"));
     *resp.status_mut() = StatusCode::BAD_GATEWAY;
     resp
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct CacheKey([u8; 32]);
-
-impl CacheKey {
-    fn new(headers: &HeaderMap, body: &str) -> Self {
-        let header = |name| {
-            headers
-                .get(name)
-                .map(HeaderValue::as_bytes)
-                .unwrap_or_default()
-        };
-        let mut hasher = Sha256::new();
-        for part in [
-            header(header::ORIGIN),
-            header(header::AUTHORIZATION),
-            body.as_bytes(),
-        ] {
-            hasher.update((part.len() as u64).to_le_bytes());
-            hasher.update(part);
-        }
-        Self(hasher.finalize().into())
-    }
-}
-
-impl std::fmt::Display for CacheKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let [a, b, c, d, ..] = self.0;
-        write!(f, "{:08x}", u32::from_be_bytes([a, b, c, d]))
-    }
 }
 
 fn is_refresh_grant(params: &BTreeMap<String, String>) -> bool {
