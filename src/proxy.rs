@@ -65,7 +65,12 @@ impl TokenProxy {
         })
     }
 
-    async fn forward_bypass(&self, method: Method, headers: HeaderMap, body: String) -> Response {
+    async fn forward_bypass(
+        &self,
+        method: Method,
+        headers: HeaderMap,
+        body: Option<String>,
+    ) -> Response {
         let resp = self.forward_upstream(method, headers, body).await;
         (CacheStatus::Bypass, resp.map(Body::from)).into_response()
     }
@@ -78,7 +83,9 @@ impl TokenProxy {
         let (cache_status, resp) = self
             .cache
             .get_or_fetch(key, async move {
-                proxy.forward_upstream(Method::POST, headers, body).await
+                proxy
+                    .forward_upstream(Method::POST, headers, Some(body))
+                    .await
             })
             .await
             .unwrap_or_else(|| (CacheStatus::Miss, bad_gateway()));
@@ -91,78 +98,44 @@ impl TokenProxy {
         &self,
         method: Method,
         headers: HeaderMap,
-        body: String,
+        body: Option<String>,
     ) -> axum::http::Response<Bytes> {
-        let req = self.build_upstream_request(method, headers, body);
-        let mut resp = match self.client.execute(req).await {
-            Ok(resp) => resp,
-            Err(err) => {
-                let err = err.without_url();
-                tracing::error!(
-                    error = ?err,
-                    is_timeout = err.is_timeout(),
-                    is_connect = err.is_connect(),
-                    "upstream request failed"
-                );
-                return bad_gateway();
-            }
-        };
-
-        let status = resp.status();
-        strip_hop_by_hop(resp.headers_mut());
-        resp.headers_mut().remove(X_TOKEN_CACHE);
-        let headers = std::mem::take(resp.headers_mut());
-
-        let Ok(body) = resp.bytes().await.map_err(|err| {
-            let err = err.without_url();
-            tracing::error!(
-                upstream_status = status.as_u16(),
-                error = ?err,
-                "upstream body read failed"
-            );
-        }) else {
-            return bad_gateway();
-        };
-
-        if status.is_server_error() {
-            tracing::warn!(
-                upstream_status = status.as_u16(),
-                "upstream returned server error"
-            );
-        } else if status.is_client_error() {
-            tracing::warn!(
-                upstream_status = status.as_u16(),
-                "upstream returned client error"
-            );
-        } else {
-            tracing::debug!(
-                upstream_status = status.as_u16(),
-                "upstream response received"
-            );
-        }
-
-        let mut out = axum::http::Response::new(body);
-        *out.status_mut() = status;
-        *out.headers_mut() = headers;
-        out
+        self.send_upstream(method, headers, body)
+            .await
+            .inspect(log_upstream_response)
+            .unwrap_or_else(|err| {
+                log_upstream_error(err);
+                bad_gateway()
+            })
     }
 
-    fn build_upstream_request(
+    async fn send_upstream(
         &self,
         method: Method,
         mut headers: HeaderMap,
-        body: String,
-    ) -> reqwest::Request {
+        body: Option<String>,
+    ) -> Result<axum::http::Response<Bytes>, reqwest::Error> {
         strip_hop_by_hop(&mut headers);
         headers.remove(header::HOST);
         headers.remove(header::ACCEPT_ENCODING);
 
-        let mut req = reqwest::Request::new(method, self.token_url.as_ref().clone());
-        *req.headers_mut() = headers;
-        if !body.is_empty() {
-            *req.body_mut() = Some(body.into());
+        let mut req = self
+            .client
+            .request(method, self.token_url.as_ref().clone())
+            .headers(headers);
+        if let Some(body) = body {
+            req = req.body(body);
         }
-        req
+
+        let mut resp = req.send().await?;
+        let status = resp.status();
+        let mut headers = std::mem::take(resp.headers_mut());
+        strip_hop_by_hop(&mut headers);
+
+        let mut out = axum::http::Response::new(resp.bytes().await?);
+        *out.status_mut() = status;
+        *out.headers_mut() = headers;
+        Ok(out)
     }
 }
 
@@ -198,9 +171,7 @@ async fn trace_request(req: Request, next: Next) -> Response {
 }
 
 async fn options_token(State(proxy): State<TokenProxy>, headers: HeaderMap) -> Response {
-    proxy
-        .forward_bypass(Method::OPTIONS, headers, String::new())
-        .await
+    proxy.forward_bypass(Method::OPTIONS, headers, None).await
 }
 
 async fn post_token(
@@ -215,8 +186,35 @@ async fn post_token(
     if is_refresh_grant(&params) {
         proxy.coalesce_refresh(headers, body).await
     } else {
-        proxy.forward_bypass(Method::POST, headers, body).await
+        proxy
+            .forward_bypass(Method::POST, headers, Some(body))
+            .await
     }
+}
+
+fn log_upstream_response(resp: &axum::http::Response<Bytes>) {
+    let status = resp.status();
+    if status.is_client_error() || status.is_server_error() {
+        tracing::warn!(
+            upstream_status = status.as_u16(),
+            "upstream returned error status"
+        );
+    } else {
+        tracing::debug!(
+            upstream_status = status.as_u16(),
+            "upstream response received"
+        );
+    }
+}
+
+fn log_upstream_error(err: reqwest::Error) {
+    let err = err.without_url();
+    tracing::error!(
+        error = ?err,
+        is_timeout = err.is_timeout(),
+        is_connect = err.is_connect(),
+        "upstream request failed"
+    );
 }
 
 fn strip_hop_by_hop(headers: &mut HeaderMap) {
