@@ -28,7 +28,7 @@ pub async fn run_with_listener(
         listen_addr = %listener.local_addr()?,
         upstream_url = %args.upstream_url,
         cache_ttl = %args.cache_ttl,
-        "Starting oauth2-refresh-coalescer"
+        "starting oauth2-refresh-coalescer"
     );
 
     let tracker = TaskTracker::new();
@@ -41,6 +41,13 @@ pub async fn run_with_listener(
         .context("HTTP server error")?;
 
     tracker.close();
-    let _ = tokio::time::timeout(drain_timeout, tracker.wait()).await;
+    match tokio::time::timeout(drain_timeout, tracker.wait()).await {
+        Ok(()) => tracing::info!("graceful shutdown complete"),
+        Err(_) => tracing::warn!(
+            remaining = tracker.len(),
+            drain_timeout = %humantime::format_duration(drain_timeout),
+            "graceful shutdown timed out with in-flight tasks remaining"
+        ),
+    }
     Ok(())
 }
