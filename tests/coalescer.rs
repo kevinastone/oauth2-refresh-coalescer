@@ -155,8 +155,8 @@ impl Harness {
         let args = Args {
             listen_addr: addr,
             upstream_url: format!("http://{up_addr}").parse().unwrap(),
-            upstream_host: Some("idm.k8s.kevinastone.com".to_string()),
-            ca_cert_path: None,
+            upstream_host: Some(HeaderValue::from_static("idm.k8s.kevinastone.com")),
+            ca_certs: None,
             cache_ttl_secs: ttl_secs,
             cache_max_entries: 1024,
             max_body_bytes,

@@ -1,6 +1,6 @@
+use axum::http::HeaderValue;
 use clap::Parser;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::path::PathBuf;
 use std::time::Duration;
 use url::Url;
 
@@ -20,11 +20,11 @@ pub struct Args {
 
     /// Override upstream Host header, e.g. idm.k8s.kevinastone.com
     #[arg(long, env = "UPSTREAM_HOST")]
-    pub upstream_host: Option<String>,
+    pub upstream_host: Option<HeaderValue>,
 
     /// Path to PEM CA bundle verifying upstream TLS, e.g. /etc/kanidm-ca/ca.crt
-    #[arg(long, env = "CA_CERT_PATH")]
-    pub ca_cert_path: Option<PathBuf>,
+    #[arg(long = "ca-cert-path", env = "CA_CERT_PATH", value_parser = parse_ca_bundle)]
+    pub ca_certs: Option<std::vec::Vec<reqwest::Certificate>>,
 
     /// TTL in seconds for cached 200 OK refresh_token responses
     #[arg(long, env = "CACHE_TTL_SECS", default_value_t = 10)]
@@ -70,4 +70,14 @@ fn parse_upstream_url(raw: &str) -> Result<Url, String> {
         return Err("upstream URL must not embed credentials".to_string());
     }
     Ok(url)
+}
+
+fn parse_ca_bundle(path: &str) -> Result<Vec<reqwest::Certificate>, String> {
+    let pem = std::fs::read(path).map_err(|e| format!("failed to read CA bundle '{path}': {e}"))?;
+    let certs = reqwest::Certificate::from_pem_bundle(&pem)
+        .map_err(|e| format!("failed to parse CA bundle '{path}': {e}"))?;
+    if certs.is_empty() {
+        return Err(format!("CA bundle '{path}' contained no certificates"));
+    }
+    Ok(certs)
 }

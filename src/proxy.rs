@@ -51,12 +51,6 @@ pub struct AppState {
 impl AppState {
     pub fn new(args: &Args, tracker: TaskTracker) -> anyhow::Result<Self> {
         let token_endpoint = args.token_endpoint_url()?;
-        let upstream_host = args
-            .upstream_host
-            .as_deref()
-            .map(HeaderValue::from_str)
-            .transpose()
-            .context("invalid UPSTREAM_HOST header value")?;
 
         let mut builder = reqwest::Client::builder()
             .https_only(args.upstream_url.scheme() == "https")
@@ -64,13 +58,8 @@ impl AppState {
             .pool_idle_timeout(Duration::from_secs(30))
             .timeout(args.upstream_timeout());
 
-        if let Some(ref ca_path) = args.ca_cert_path {
-            let pem = std::fs::read(ca_path)
-                .with_context(|| format!("failed to read CA bundle at {ca_path:?}"))?;
-            let certs = reqwest::Certificate::from_pem_bundle(&pem)
-                .with_context(|| format!("failed to parse CA bundle at {ca_path:?}"))?;
-            anyhow::ensure!(!certs.is_empty(), "CA bundle at {ca_path:?} is empty");
-            builder = builder.tls_certs_only(certs);
+        if let Some(ref certs) = args.ca_certs {
+            builder = builder.tls_certs_only(certs.clone());
         }
 
         let cache = Cache::builder()
@@ -81,7 +70,7 @@ impl AppState {
         Ok(Self {
             upstream_client: builder.build().context("failed to build upstream client")?,
             token_endpoint,
-            upstream_host,
+            upstream_host: args.upstream_host.clone(),
             max_body_bytes: args.max_body_bytes,
             cache,
             tracker,
